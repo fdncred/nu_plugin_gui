@@ -80,20 +80,42 @@ pub enum UiMessage {
     Term(u64, TermMessage),
 }
 
+/// Why the `gui run` call thread couldn't give a window what it asked for.
+/// Its text is what the window shows.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CallError {
+    /// A closure or command failed: the shell's error as one line, as
+    /// [`error_text`] writes it.
+    #[error("{0}")]
+    Shell(String),
+    /// The shell has no `nu-highlight` command to color Nushell source.
+    #[error("the shell has no nu-highlight")]
+    NoHighlighter,
+    /// The call thread went away before it answered.
+    #[error("the shell stopped answering")]
+    Gone,
+}
+
+impl From<ShellError> for CallError {
+    fn from(err: ShellError) -> Self {
+        Self::Shell(error_text(&err))
+    }
+}
+
 /// Requests from a window to its `gui run` call thread.
 pub enum CallRequest {
     /// Evaluate a closure with `input` as `$in` and as its first argument.
     Eval {
         closure: Closure,
         input: Value,
-        reply: oneshot::Sender<Result<Value, String>>,
+        reply: oneshot::Sender<Result<Value, CallError>>,
     },
     /// Color Nushell source with the shell's own `nu-highlight`, which
     /// follows the user's `color_config`. The reply is the source with ANSI
     /// escapes.
     Highlight {
         source: String,
-        reply: oneshot::Sender<Result<String, String>>,
+        reply: oneshot::Sender<Result<String, CallError>>,
     },
     /// The window closed; this is the record `gui run` returns.
     Done(Value),
@@ -185,7 +207,12 @@ pub fn run_window(
                 let _ = reply.send(result);
             }
             Ok(CallRequest::Highlight { source, reply }) => {
-                let _ = reply.send(nu_highlight(engine, source, span));
+                // A preview that moved on to another file dropped the
+                // receiver. Skipping its request keeps a run of selections
+                // from queueing `nu-highlight` calls ahead of the hooks.
+                if !reply.is_canceled() {
+                    let _ = reply.send(nu_highlight(engine, source, span));
+                }
             }
             Ok(CallRequest::Done(result)) => return Ok(result),
             Ok(CallRequest::Failed(msg)) => {
@@ -208,33 +235,50 @@ pub fn run_window(
 
 /// Evaluate a hook or source closure: the state record (or source input)
 /// is `$in` and, when the closure declares a parameter, its first argument.
+///
+/// # Arguments
+///
+/// * `engine` - the live `gui run` or `gui debug` call's engine
+/// * `closure` - the hook or source closure
+/// * `input` - the state record, or the source's input
+/// * `span` - where errors point: the command's head
+///
+/// # Returns
+///
+/// What the closure returned.
+///
+/// # Errors
+///
+/// Returns `CallError::Shell` with the shell's error when the closure fails.
 pub fn eval(
     engine: &EngineInterface,
     closure: Closure,
     input: Value,
     span: Span,
-) -> Result<Value, String> {
+) -> Result<Value, CallError> {
     let closure = Spanned {
         item: closure,
         span,
     };
-    engine
-        .eval_closure(&closure, vec![input.clone()], Some(input))
-        .map_err(|err| error_text(&err))
+    Ok(engine.eval_closure(&closure, vec![input.clone()], Some(input))?)
 }
 
-/// `source` colored by the shell's `nu-highlight`.
-fn nu_highlight(engine: &EngineInterface, source: String, span: Span) -> Result<String, String> {
+/// `source` colored by the shell's `nu-highlight`, as text with ANSI
+/// escapes.
+///
+/// # Errors
+///
+/// Returns `CallError::NoHighlighter` when the shell has no `nu-highlight`,
+/// and `CallError::Shell` when looking it up or running it fails.
+fn nu_highlight(engine: &EngineInterface, source: String, span: Span) -> Result<String, CallError> {
     let decl = engine
-        .find_decl("nu-highlight")
-        .map_err(|err| error_text(&err))?
-        .ok_or_else(|| "the shell has no nu-highlight".to_string())?;
+        .find_decl("nu-highlight")?
+        .ok_or(CallError::NoHighlighter)?;
     let input = PipelineData::value(Value::string(source, span), None);
-    engine
+    Ok(engine
         .call_decl(decl, EvaluatedCall::new(span), input, true, false)
         .and_then(|out| out.into_value(span))
-        .and_then(Value::into_string)
-        .map_err(|err| error_text(&err))
+        .and_then(Value::into_string)?)
 }
 
 /// An error as one line: its message and labels.
@@ -250,5 +294,24 @@ pub fn error_text(err: &ShellError) -> String {
         labeled.msg
     } else {
         format!("{}: {}", labeled.msg, labels.join("; "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nu_protocol::shell_error::generic::GenericError;
+    use nu_protocol::{ShellError, Span};
+
+    use super::CallError;
+
+    #[test]
+    fn call_errors_read_as_the_window_shows_them() {
+        assert_eq!(CallError::Gone.to_string(), "the shell stopped answering");
+        assert_eq!(
+            CallError::NoHighlighter.to_string(),
+            "the shell has no nu-highlight"
+        );
+        let err = ShellError::Generic(GenericError::new("Bad", "here", Span::test_data()));
+        assert_eq!(CallError::from(err).to_string(), "Bad: here");
     }
 }

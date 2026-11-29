@@ -27,6 +27,10 @@ pub struct Widget {
     /// subexpression that built it (`gui split [(ls | gui table) ...]`).
     #[serde(default)]
     pub data: Option<Value>,
+    /// The columns of `data` its pipeline's metadata marks as paths (`ls`
+    /// marks `name`). Empty for `--data`, which has no metadata.
+    #[serde(default)]
+    path_columns: Vec<String>,
     /// Id of the widget whose current value drives this one.
     #[serde(default)]
     pub from: Option<String>,
@@ -53,6 +57,7 @@ impl Widget {
             kind,
             children: Vec::new(),
             data: None,
+            path_columns: Vec::new(),
             from: None,
             source: None,
             hooks: Hooks::default(),
@@ -60,6 +65,24 @@ impl Widget {
             focus: false,
             disabled: false,
         }
+    }
+
+    /// Give the widget data of its own.
+    ///
+    /// # Arguments
+    ///
+    /// * `data` - the rows or value the widget shows
+    /// * `path_columns` - the columns the data's pipeline metadata marks as
+    ///   paths; empty for data without metadata (a hook's, `--data`)
+    pub fn set_data(&mut self, data: Value, path_columns: Vec<String>) {
+        self.data = Some(data);
+        self.path_columns = path_columns;
+    }
+
+    /// The columns of the widget's own data that its pipeline metadata
+    /// marks as paths.
+    pub fn path_columns(&self) -> &[String] {
+        &self.path_columns
     }
 
     /// Whether this widget stretches to fill its parent. Data widgets,

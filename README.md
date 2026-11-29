@@ -174,7 +174,7 @@ Ticking a box also highlights its row, so one click runs `--on-select` twice. Th
 
 The window draws data in the colors Nushell gives it in the terminal:
 
-- **File names** in `LS_COLORS`, or Nushell's own defaults when it isn't set, as `ls` colors them. That covers the columns pipeline metadata marks as paths (`ls` marks `name`), a `name` column beside a `type` column, list items that show one of those, and every node of `gui tree --walk`. `$env.config.ls.use_ls_colors = false` turns it off.
+- **File names** in `LS_COLORS`, or Nushell's own defaults when it isn't set, as `ls` colors them. That covers the columns pipeline metadata marks as paths (`ls` marks `name`) in rows piped straight in, a `name` column beside a `type` column, list items that show one of those, and every node of `gui tree --walk`. Rows from `--data`, `--items`, `--from`, a source closure or a hook have no metadata, so only the `name` beside `type` rule colors them. `$env.config.ls.use_ls_colors = false` turns it off.
 - **Values by type** in `$env.config.color_config`, as `table` draws them: table cells, the values in a data tree's `key: value` labels, and table headers in `header`. An entry that is a closure is skipped.
 - **Files in a preview** by their syntax, with bat's grammars and a theme that matches the window. Nushell files (`.nu`, `.nuon`) go through the shell's own `nu-highlight`.
 - **ANSI escapes** in a preview, label, log or status line, so `nu-highlight`, `ansi` and `bat --color=always` keep their colors.

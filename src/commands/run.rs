@@ -227,7 +227,6 @@ pub fn new_session(
     // plugin connection when the shell is a newer nushell than this plugin's
     // crates: the config fails to decode and the engine interface hangs up.
     let config = std::sync::Arc::new(nu_protocol::Config::default());
-    let path_columns = app.path_columns.clone();
     let mut session = Session::new(app, cwd.clone(), config, refresh);
     // The colors come from `$env.config` read as a plain value, which decodes
     // whatever version the shell is.
@@ -240,15 +239,15 @@ pub fn new_session(
     let use_ls_colors = section("ls")
         .and_then(|ls| ls.get("use_ls_colors")?.as_bool().ok())
         .unwrap_or(true);
-    session.file_colors = use_ls_colors.then(|| {
+    let file_colors = use_ls_colors.then(|| {
         let ls_colors = engine
             .get_env_var("LS_COLORS")
             .ok()
             .flatten()
             .and_then(|v| v.into_string().ok());
-        FileColors::new(ls_colors, cwd, path_columns)
+        FileColors::new(ls_colors, cwd)
     });
-    session.type_colors = std::sync::Arc::new(TypeColors::new(section("color_config")));
+    session.set_colors(file_colors, TypeColors::new(section("color_config")));
     Ok(session)
 }
 

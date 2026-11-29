@@ -93,12 +93,144 @@ const DIM_FADE: f32 = 0.35;
 /// "minimum contrast" setting for the same reason.
 const MIN_CONTRAST: f32 = 3.0;
 
+/// What colored text is drawn over, so it can be kept readable there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Surface {
+    /// The window's background: labels, logs, the status bar, previews.
+    Window,
+    /// A table's header row.
+    TableHeader,
+    /// A row of a striped table, which hovering and selecting tint.
+    TableRow,
+    /// A row of a list or tree, which hovering and selecting tint.
+    ListRow,
+}
+
+impl Surface {
+    /// Every background text on this surface can sit on, its usual one
+    /// first. A row's tints are translucent, so each is laid over what is
+    /// under it: luminance is measured on the color that shows.
+    fn backgrounds(self, theme: &Theme) -> [Hsla; 4] {
+        let colors = &theme.colors;
+        let window = colors.background;
+        // gpui-component draws a selected row in the active color, or in
+        // the accent when the theme turns active highlighting off.
+        let selected = |active: Hsla| {
+            if theme.list.active_highlight {
+                active
+            } else {
+                colors.accent
+            }
+        };
+        match self {
+            Surface::Window => [window; 4],
+            Surface::TableHeader => [window.blend(colors.table).blend(colors.table_head); 4],
+            Surface::TableRow => {
+                let base = window.blend(colors.table);
+                [
+                    base,
+                    base.blend(colors.table_even),
+                    base.blend(colors.table_hover),
+                    base.blend(selected(colors.table_active)),
+                ]
+            }
+            Surface::ListRow => {
+                let base = window.blend(colors.list);
+                [
+                    base,
+                    base,
+                    base.blend(colors.list_hover),
+                    base.blend(selected(colors.list_active)),
+                ]
+            }
+        }
+    }
+}
+
+/// The backgrounds of a [`Surface`] in one theme, with their luminances
+/// worked out once.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Backdrop {
+    colors: [Hsla; 4],
+    luminances: [f32; 4],
+}
+
+impl Backdrop {
+    /// The backgrounds of `surface` in `theme`.
+    pub fn new(surface: Surface, theme: &Theme) -> Self {
+        Self::of(surface.backgrounds(theme))
+    }
+
+    /// The backdrop for `surface` in `theme`, kept in `cache` while the
+    /// theme's colors for it stay the same. They change when the window
+    /// switches between light and dark, and a widget that draws many cells
+    /// works their luminances out once instead of for each cell.
+    ///
+    /// # Arguments
+    ///
+    /// * `cache` - the widget's last backdrop, `None` before its first
+    /// * `surface` - what the widget's text is drawn over
+    /// * `theme` - the window's theme
+    ///
+    /// # Returns
+    ///
+    /// The backdrop, which is also left in `cache`.
+    pub fn cached(cache: &mut Option<Backdrop>, surface: Surface, theme: &Theme) -> Backdrop {
+        let colors = surface.backgrounds(theme);
+        match cache {
+            Some(backdrop) if backdrop.colors == colors => *backdrop,
+            _ => *cache.insert(Self::of(colors)),
+        }
+    }
+
+    /// One background: what a run with a background of its own sits on.
+    fn solid(color: Hsla) -> Self {
+        Self::of([color; 4])
+    }
+
+    fn of(colors: [Hsla; 4]) -> Self {
+        Self {
+            colors,
+            luminances: colors.map(luminance),
+        }
+    }
+
+    /// The least contrast `color` has against any of the backgrounds.
+    fn contrast(&self, color: Hsla) -> f32 {
+        let lum = luminance(color);
+        self.luminances
+            .iter()
+            .map(|behind| contrast(lum, *behind))
+            .fold(f32::INFINITY, f32::min)
+    }
+}
+
 /// A terminal style as GPUI draws it. The six colors from red to cyan and
 /// their bright versions come from the window's theme, so text from
 /// `nu-highlight` or `LS_COLORS` reads on a light window as well as a dark
 /// one. Black, white, the 256-color palette and 24-bit colors keep the
-/// values a terminal gives them.
-pub fn highlight(style: &TermStyle, theme: &Theme) -> HighlightStyle {
+/// values a terminal gives them, made lighter or darker where they would
+/// fade into what they are drawn on.
+///
+/// # Arguments
+///
+/// * `style` - the terminal style: colors, bold, reverse, hidden, dim, ...
+/// * `theme` - the window's theme, for the named colors
+/// * `backdrop` - what the text is drawn over, unless the style gives it
+///   a background of its own
+///
+/// # Returns
+///
+/// The GPUI style for the run.
+///
+/// # Examples
+///
+/// ```ignore
+/// let red = TermStyle { foreground: Some(TermColor::Red), ..TermStyle::default() };
+/// let backdrop = Backdrop::new(Surface::Window, theme);
+/// assert_eq!(highlight(&red, theme, &backdrop).color, Some(theme.red));
+/// ```
+pub fn highlight(style: &TermStyle, theme: &Theme, backdrop: &Backdrop) -> HighlightStyle {
     let font = style.font_style;
     let mut color = style.foreground.map(|c| term_color(c, theme));
     let mut background = style.background.map(|c| term_color(c, theme));
@@ -111,8 +243,10 @@ pub fn highlight(style: &TermStyle, theme: &Theme) -> HighlightStyle {
     if font.hidden {
         color = Some(gpui::transparent_black());
     } else {
-        let behind = background.unwrap_or(theme.background);
-        color = color.map(|c| readable(c, behind));
+        color = color.map(|c| match background {
+            Some(own) => readable(c, &Backdrop::solid(own)),
+            None => readable(c, backdrop),
+        });
     }
     HighlightStyle {
         color,
@@ -132,20 +266,36 @@ pub fn highlight(style: &TermStyle, theme: &Theme) -> HighlightStyle {
     }
 }
 
-/// [`highlight`] for every run of `spans`.
+/// [`highlight`] for every run of `spans`, drawn over the window's
+/// background.
+///
+/// # Returns
+///
+/// The byte ranges of `spans`, each with its GPUI style.
 pub fn highlights(spans: &Spans, theme: &Theme) -> Vec<(Range<usize>, HighlightStyle)> {
+    let backdrop = Backdrop::new(Surface::Window, theme);
     spans
         .iter()
-        .map(|(range, style)| (range.clone(), highlight(style, theme)))
+        .map(|(range, style)| (range.clone(), highlight(style, theme, &backdrop)))
         .collect()
 }
 
-/// `text` drawn in the colors its ANSI escapes ask for, without the escapes.
+/// `text` drawn in the colors its ANSI escapes ask for, without the escapes,
+/// over the window's background.
+///
+/// # Arguments
+///
+/// * `text` - a label, log line or status text, which may hold escapes
+/// * `theme` - the window's theme
+///
+/// # Returns
+///
+/// The text to draw: as it is when it has no escapes.
 pub fn ansi_text(text: String, theme: &Theme) -> StyledText {
     match ansi::parse(&text) {
         Some(painted) => {
-            let runs = highlights(&painted.spans, theme);
-            StyledText::new(painted.text).with_highlights(runs)
+            let (text, spans) = painted.into_parts();
+            StyledText::new(text).with_highlights(highlights(&spans, theme))
         }
         None => StyledText::new(text),
     }
@@ -154,16 +304,29 @@ pub fn ansi_text(text: String, theme: &Theme) -> StyledText {
 /// `text` drawn plain up to byte `from` and in `style` after it: a file
 /// name in its `LS_COLORS` (`from` is 0), or the value in a tree's
 /// `key: value`.
+///
+/// # Arguments
+///
+/// * `text` - the cell, item or label text
+/// * `from` - the byte the styled part starts at; past the end, none is
+/// * `style` - the style of the rest, or `None` to draw it all plain
+/// * `theme` - the window's theme
+/// * `backdrop` - what the text is drawn over
+///
+/// # Returns
+///
+/// The text to draw.
 pub fn styled_from(
     text: String,
     from: usize,
     style: Option<TermStyle>,
     theme: &Theme,
+    backdrop: &Backdrop,
 ) -> StyledText {
     let rest = from.min(text.len())..text.len();
     let styled = StyledText::new(text);
     match style {
-        Some(style) => styled.with_highlights([(rest, highlight(&style, theme))]),
+        Some(style) => styled.with_highlights([(rest, highlight(&style, theme, backdrop))]),
         None => styled,
     }
 }
@@ -247,21 +410,25 @@ fn xterm_rgb(n: u8) -> (u8, u8, u8) {
 }
 
 /// `color` made lighter or darker, keeping its hue, until it has
-/// [`MIN_CONTRAST`] against `background`. Colors that already have it are
-/// left alone.
-fn readable(color: Hsla, background: Hsla) -> Hsla {
-    let behind = luminance(background);
-    if contrast(luminance(color), behind) >= MIN_CONTRAST {
+/// [`MIN_CONTRAST`] against every background of `behind`. Colors that
+/// already have it are left alone.
+fn readable(color: Hsla, behind: &Backdrop) -> Hsla {
+    if behind.contrast(color) >= MIN_CONTRAST {
         return color;
     }
-    // Away from the background: darker on a light one, lighter on a dark
-    // one. Lightness moves luminance one way only, so a binary search finds
-    // the smallest change that is enough.
-    let toward = if behind > 0.18 { 0.0 } else { 1.0 };
+    // Away from the usual background: darker on a light one, lighter on a
+    // dark one. A row's tints are near it, so the same way suits them, and
+    // lightness moves luminance one way only, so a binary search finds the
+    // smallest change that is enough.
+    let toward = if behind.luminances[0] > 0.18 {
+        0.0
+    } else {
+        1.0
+    };
     let (mut near, mut far) = (color.l, toward);
     for _ in 0..12 {
         let mid = (near + far) / 2.0;
-        if contrast(luminance(Hsla { l: mid, ..color }), behind) >= MIN_CONTRAST {
+        if behind.contrast(Hsla { l: mid, ..color }) >= MIN_CONTRAST {
             far = mid;
         } else {
             near = mid;
@@ -320,14 +487,104 @@ mod tests {
         let pale = rgb_color(xterm_rgb(186));
         assert!(contrast(luminance(pale), luminance(white)) < MIN_CONTRAST);
 
-        let on_white = readable(pale, white);
+        let on_white = readable(pale, &Backdrop::solid(white));
         assert!(contrast(luminance(on_white), luminance(white)) >= MIN_CONTRAST);
         assert!(on_white.l < pale.l, "darker on white");
         assert_eq!(on_white.h, pale.h, "same hue");
-        assert_eq!(readable(pale, black), pale, "already readable");
+        assert_eq!(
+            readable(pale, &Backdrop::solid(black)),
+            pale,
+            "already readable"
+        );
 
         let navy = rgb_color((0, 0, 95));
-        assert!(readable(navy, black).l > navy.l, "lighter on black");
+        assert!(
+            readable(navy, &Backdrop::solid(black)).l > navy.l,
+            "lighter on black"
+        );
+    }
+
+    fn white_theme() -> Theme {
+        let mut theme = Theme::default();
+        let white = rgb_color((255, 255, 255));
+        // A selected row's tint, as gpui-component's default themes have it.
+        let tint = rgb_color((59, 130, 246)).alpha(0.2);
+        theme.colors.background = white;
+        theme.colors.foreground = rgb_color((0, 0, 0));
+        theme.colors.table = white;
+        theme.colors.list = white;
+        theme.colors.table_active = tint;
+        theme.colors.list_active = tint;
+        theme.colors.accent = tint;
+        theme
+    }
+
+    fn font(set: impl FnOnce(&mut lscolors::FontStyle)) -> TermStyle {
+        let mut style = TermStyle::default();
+        set(&mut style.font_style);
+        style
+    }
+
+    #[test]
+    fn reverse_swaps_hidden_hides_and_dim_fades() {
+        let theme = white_theme();
+        let backdrop = Backdrop::new(Surface::Window, &theme);
+
+        let reversed = highlight(&font(|f| f.reverse = true), &theme, &backdrop);
+        assert_eq!(reversed.color, Some(theme.background));
+        assert_eq!(reversed.background_color, Some(theme.foreground));
+
+        let red_hidden = TermStyle {
+            foreground: Some(TermColor::Red),
+            ..font(|f| f.hidden = true)
+        };
+        let hidden = highlight(&red_hidden, &theme, &backdrop);
+        assert_eq!(hidden.color, Some(gpui::transparent_black()));
+
+        let dim = highlight(&font(|f| f.dimmed = true), &theme, &backdrop);
+        assert_eq!(dim.fade_out, Some(DIM_FADE));
+        assert_eq!(dim.color, None, "no color of its own");
+        let bold = highlight(&font(|f| f.bold = true), &theme, &backdrop);
+        assert_eq!(bold.font_weight, Some(FontWeight::BOLD));
+    }
+
+    #[test]
+    fn colors_stay_readable_on_a_selected_row() {
+        let theme = white_theme();
+        // A gray with 3:1 on white, and less on the blue of a selected row.
+        let gray = TermStyle {
+            foreground: Some(TermColor::RGB(145, 145, 145)),
+            ..TermStyle::default()
+        };
+        let window = Backdrop::new(Surface::Window, &theme);
+        let rows = Backdrop::new(Surface::TableRow, &theme);
+        let on_window = highlight(&gray, &theme, &window).color.expect("colored");
+        assert_eq!(on_window, rgb_color((145, 145, 145)), "already readable");
+        assert!(rows.contrast(on_window) < MIN_CONTRAST);
+
+        let on_rows = highlight(&gray, &theme, &rows).color.expect("colored");
+        assert!(on_rows.l < on_window.l, "darker");
+        assert!(rows.contrast(on_rows) >= MIN_CONTRAST);
+        let on_list = highlight(&gray, &theme, &Backdrop::new(Surface::ListRow, &theme));
+        assert_eq!(on_list.color, Some(on_rows), "lists tint the same way here");
+    }
+
+    #[test]
+    fn a_cached_backdrop_follows_the_theme() {
+        let mut theme = white_theme();
+        let mut cache = None;
+        let light = Backdrop::cached(&mut cache, Surface::TableRow, &theme);
+        assert_eq!(cache, Some(light));
+        assert_eq!(
+            Backdrop::cached(&mut cache, Surface::TableRow, &theme),
+            light
+        );
+
+        theme.colors.background = rgb_color((0, 0, 0));
+        theme.colors.table = theme.colors.background;
+        let dark = Backdrop::cached(&mut cache, Surface::TableRow, &theme);
+        assert_ne!(dark, light);
+        assert_eq!(cache, Some(dark));
     }
 
     #[test]

@@ -140,9 +140,9 @@ pub struct Session {
     pub notices: Vec<Notice>,
     /// `LS_COLORS` for the file names in tables, lists and directory trees;
     /// `None` when `$env.config.ls.use_ls_colors` is off.
-    pub file_colors: Option<FileColors>,
+    file_colors: Option<FileColors>,
     /// `color_config`'s colors for values by type, and for table headers.
-    pub type_colors: Arc<TypeColors>,
+    type_colors: Arc<TypeColors>,
 }
 
 impl Session {
@@ -180,6 +180,28 @@ impl Session {
             file_colors: None,
             type_colors: Arc::default(),
         }
+    }
+
+    /// Set the colors the view draws with.
+    ///
+    /// # Arguments
+    ///
+    /// * `file_colors` - `LS_COLORS` for file names, or `None` to draw them
+    ///   plain
+    /// * `type_colors` - `color_config`'s colors for values by type
+    pub fn set_colors(&mut self, file_colors: Option<FileColors>, type_colors: TypeColors) {
+        self.file_colors = file_colors;
+        self.type_colors = Arc::new(type_colors);
+    }
+
+    /// `LS_COLORS` for file names; `None` when they are drawn plain.
+    pub fn file_colors(&self) -> Option<&FileColors> {
+        self.file_colors.as_ref()
+    }
+
+    /// `color_config`'s colors for values by type, and for table headers.
+    pub fn type_colors(&self) -> &Arc<TypeColors> {
+        &self.type_colors
     }
 
     /// Set initial values and resolve every widget's content. Returns the
@@ -264,15 +286,51 @@ impl Session {
 
     /// Indexes of the rows a search lets through, in order.
     pub fn visible(&self, id: &str) -> Vec<usize> {
-        let rows = self.rows(id);
+        self.visible_of(id, &self.rows(id))
+    }
+
+    /// [`Session::visible`] for `rows`, the widget's [`Session::rows`], when
+    /// the caller has them already.
+    ///
+    /// # Returns
+    ///
+    /// The indexes into `rows` of the rows the searches on `id` let through.
+    pub fn visible_of(&self, id: &str, rows: &[Value]) -> Vec<usize> {
         let searches = self.searches_for(id);
-        (0..rows.len())
-            .filter(|i| {
+        rows.iter()
+            .enumerate()
+            .filter(|(_, row)| {
                 searches
                     .iter()
-                    .all(|(query, opts)| self.row_matches(&rows[*i], query, opts))
+                    .all(|(query, opts)| self.row_matches(row, query, opts))
             })
+            .map(|(i, _)| i)
             .collect()
+    }
+
+    /// The columns of what `id` shows that pipeline metadata marks as
+    /// paths. Only rows straight from a pipeline have metadata: rows from a
+    /// `--from` widget, a source closure, `--data`, `--items` or a hook have
+    /// none.
+    ///
+    /// # Returns
+    ///
+    /// The path columns; empty for a widget without them.
+    pub fn path_columns(&self, id: &str) -> &[String] {
+        let Some(w) = self.widget(id) else {
+            return &[];
+        };
+        let given_items = matches!(
+            &w.kind,
+            Kind::Select(opts) | Kind::Radio(opts) | Kind::List(opts) if opts.items.is_some()
+        );
+        if given_items || w.from.is_some() || w.source.is_some() {
+            return &[];
+        }
+        match self.data_owner(w) {
+            Some(owner) => owner.path_columns(),
+            None => &self.app.path_columns,
+        }
     }
 
     /// The text a label, markdown or preview shows.
@@ -290,8 +348,16 @@ impl Session {
     }
 
     /// The file a preview shows the text of, so the view can pick its
-    /// grammar. `None` when the preview runs a closure, a hook set its
-    /// text, or the row names no file.
+    /// grammar.
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - the preview's id
+    ///
+    /// # Returns
+    ///
+    /// The file's path, or `None` when `id` isn't a preview, the preview
+    /// runs a closure, a hook set its text, or its row names no file.
     pub fn preview_file(&self, id: &str) -> Option<PathBuf> {
         let w = self.widget(id)?;
         if !matches!(w.kind, Kind::Preview { .. })
@@ -652,7 +718,9 @@ impl Session {
     fn apply_update(&mut self, update: Update) -> Vec<Effect> {
         let mut effects = Vec::new();
         if let Some(data) = update.data {
+            // A hook's data has no pipeline metadata.
             self.data = data;
+            self.app.path_columns.clear();
             let ids: Vec<String> = self
                 .app
                 .iter()
@@ -744,7 +812,7 @@ impl Session {
             _ => {
                 // Tables, trees, logs, charts, previews: the value is new data.
                 if let Some(target) = self.widget_mut(id) {
-                    target.data = Some(value);
+                    target.set_data(value, Vec::new());
                     target.source = None;
                     target.from = None;
                 }
@@ -815,16 +883,23 @@ impl Session {
     }
 
     fn base_data(&self, w: &Widget) -> Value {
-        if let Some(d) = &w.data {
-            return d.clone();
+        self.data_owner(w)
+            .and_then(|owner| owner.data.clone())
+            .unwrap_or_else(|| self.data.clone())
+    }
+
+    /// The widget whose own data `w` shows: itself, or its nearest ancestor
+    /// with data. `None` when it shows the shared data.
+    fn data_owner<'a>(&'a self, w: &'a Widget) -> Option<&'a Widget> {
+        if w.data.is_some() {
+            return Some(w);
         }
-        let ancestors = self.ancestors.get(&w.id).cloned().unwrap_or_default();
-        for a in ancestors.iter().rev() {
-            if let Some(d) = self.widget(a).and_then(|a| a.data.clone()) {
-                return d;
-            }
-        }
-        self.data.clone()
+        self.ancestors
+            .get(&w.id)?
+            .iter()
+            .rev()
+            .filter_map(|a| self.widget(a))
+            .find(|a| a.data.is_some())
     }
 
     /// The first table, tree or list in the window, which a preview without
@@ -1371,10 +1446,10 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
-    use nu_protocol::{Config, Value};
+    use nu_protocol::{Config, Record, Value};
 
     use super::{Event, Session, normalize_chord};
-    use crate::model::widget::{Kind, TableOptions};
+    use crate::model::widget::{ChoiceOptions, Kind, TableOptions};
     use crate::model::{GuiApp, Widget};
 
     fn table_session() -> Session {
@@ -1391,6 +1466,50 @@ mod tests {
         let mut session = Session::new(app, PathBuf::from("."), Arc::new(Config::default()), None);
         let _ = session.start();
         session
+    }
+
+    #[test]
+    fn only_rows_straight_from_a_pipeline_have_its_path_columns() {
+        let table = |id: &str| Widget::new(id.into(), false, Kind::Table(TableOptions::default()));
+        let mut app = GuiApp::new();
+        app.push(table("shared"));
+        let mut piped = table("piped");
+        piped.set_data(Value::test_list(vec![]), vec!["path".into()]);
+        app.push(piped);
+        let mut given = table("given");
+        given.set_data(Value::test_list(vec![]), Vec::new());
+        app.push(given);
+        let mut follows = table("follows");
+        follows.from = Some("shared".into());
+        app.push(follows);
+        let items = ChoiceOptions {
+            items: Some(vec![Value::test_string("a.rs")]),
+            ..ChoiceOptions::default()
+        };
+        app.push(Widget::new("items".into(), false, Kind::List(items)));
+        app.data = Value::test_list(vec![]);
+        app.path_columns = vec!["name".into()];
+        let mut s = Session::new(app, PathBuf::from("."), Arc::new(Config::default()), None);
+        let _ = s.start();
+
+        assert_eq!(s.path_columns("shared"), ["name"]);
+        assert_eq!(s.path_columns("piped"), ["path"]);
+        assert!(s.path_columns("given").is_empty(), "--data has no metadata");
+        assert!(s.path_columns("follows").is_empty());
+        assert!(
+            s.path_columns("items").is_empty(),
+            "--items has no metadata"
+        );
+
+        let mut values = Record::new();
+        values.push("piped", Value::test_list(vec![]));
+        let mut update = Record::new();
+        update.push("action", Value::test_string("update"));
+        update.push("values", Value::test_record(values));
+        let _ = s.hook_done(Ok(Value::test_record(update)));
+        assert!(s.path_columns("piped").is_empty(), "a hook's rows");
+        let _ = s.hook_done(Ok(Value::test_list(vec![])));
+        assert!(s.path_columns("shared").is_empty(), "a hook's shared data");
     }
 
     #[test]

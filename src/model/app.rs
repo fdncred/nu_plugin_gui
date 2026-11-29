@@ -40,7 +40,8 @@ pub struct GuiApp {
     /// The value piped into the first builder. Widgets without data of
     /// their own show it.
     pub data: Value,
-    /// Path columns from pipeline metadata (`ls` marks `name`).
+    /// The columns of `data` its pipeline metadata marks as paths (`ls`
+    /// marks `name`).
     #[serde(default)]
     pub path_columns: Vec<String>,
     #[serde(default)]
@@ -266,7 +267,7 @@ impl GuiApp {
                 let mut bound = false;
                 for root in &mut widgets {
                     if root.data.is_none() && root.source.is_none() && root.from.is_none() {
-                        root.data = Some(child.data.clone());
+                        root.set_data(child.data.clone(), child.path_columns.clone());
                         bound = true;
                     }
                 }
@@ -280,9 +281,6 @@ impl GuiApp {
                         .with_help("drop the pipe into the child, or its --data / --from"),
                     ));
                 }
-            }
-            if self.path_columns.is_empty() {
-                self.path_columns = child.path_columns;
             }
             self.binds.extend(child.binds);
             out.extend(widgets);
@@ -510,5 +508,22 @@ mod tests {
             .adopt_children(vec![child], "row-0", Span::test_data())
             .unwrap_or_default();
         assert!(kids[0].data.is_some());
+    }
+
+    #[test]
+    fn piped_child_data_keeps_its_path_columns_on_its_roots() {
+        let mut child = GuiApp::new();
+        child.push(table("table-0", true));
+        child.data = Value::test_list(vec![Value::test_int(1)]);
+        child.path_columns = vec!["name".into()];
+        let mut parent = GuiApp::new();
+        let kids = parent
+            .adopt_children(vec![child], "row-0", Span::test_data())
+            .unwrap_or_default();
+        assert_eq!(kids[0].path_columns(), ["name"]);
+        assert!(
+            parent.path_columns.is_empty(),
+            "the parent's own data has no metadata"
+        );
     }
 }

@@ -17,15 +17,23 @@ pub struct TreeNode {
     pub label: String,
     /// The data under this node, or `{name, type, size}` for a file.
     pub value: Value,
-    /// Where the label shows a value (`key: value`): the byte it starts at.
-    /// The value is [`TreeNode::shown`].
-    pub value_at: Option<usize>,
+    value_at: Option<usize>,
     pub children: Vec<TreeNode>,
 }
 
 impl TreeNode {
-    /// The value the label shows from [`TreeNode::value_at`]: the node's own,
-    /// or a record's first column for a row of a list of records.
+    /// Where the label shows a value (`key: value`): the byte it starts at.
+    /// The value is [`TreeNode::shown`].
+    pub fn value_at(&self) -> Option<usize> {
+        self.value_at
+    }
+
+    /// The value the label shows from [`TreeNode::value_at`].
+    ///
+    /// # Returns
+    ///
+    /// The node's own value, or a record's first column for a row of a list
+    /// of records; `None` when the label shows no value.
     pub fn shown(&self) -> Option<&Value> {
         self.value_at?;
         match &self.value {

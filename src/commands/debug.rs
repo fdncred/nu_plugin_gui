@@ -85,7 +85,8 @@ are ignored."
         let refresh = closure_arg(call, 0)?;
         let mut session = new_session(engine, call, input, refresh)?;
         let mut eval = |closure: &nu_protocol::engine::Closure, input: Value| {
-            runtime::eval(engine, closure.clone(), input, span)
+            // The session shows an error as its message.
+            runtime::eval(engine, closure.clone(), input, span).map_err(|err| err.to_string())
         };
         let start = session.start();
         drive::drain(&mut session, start, &mut eval, span)?;

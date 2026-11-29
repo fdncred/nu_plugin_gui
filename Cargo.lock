@@ -5482,6 +5482,7 @@ dependencies = [
  "raw-window-handle",
  "serde",
  "syntect",
+ "thiserror 2.0.21",
  "two-face",
  "typetag",
  "vte",

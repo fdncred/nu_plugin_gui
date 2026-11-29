@@ -33,7 +33,7 @@ impl TypeColors {
             // the one form both sides share.
             .filter_map(|(name, style)| {
                 let painted = ansi::parse(&format!("{}x", style.prefix()))?;
-                Some((name, painted.spans.first()?.1))
+                Some((name, painted.spans().first()?.1))
             })
             .collect();
         Self { styles }

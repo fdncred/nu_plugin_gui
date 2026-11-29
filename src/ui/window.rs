@@ -38,8 +38,8 @@ use gpui::component::table::{DataTable, TableEvent, TableState};
 use gpui::component::text::{TextView, TextViewState};
 use gpui::component::tree::{TreeItem, TreeState, tree};
 use gpui::component::{
-    ActiveTheme as _, Disableable as _, IndexPath, Sizable as _, StyledExt as _, WindowExt as _,
-    h_flex, h_resizable, resizable_panel, v_flex, v_resizable,
+    ActiveTheme as _, Disableable as _, IndexPath, Sizable as _, StyledExt as _, Theme,
+    WindowExt as _, h_flex, h_resizable, resizable_panel, v_flex, v_resizable,
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -50,19 +50,19 @@ use gpui::{
 };
 use nu_protocol::{Span, Value};
 
-use super::controls::{ItemsDelegate, OnCheck, RowsDelegate};
+use super::controls::{ItemsDelegate, OnCheck, Rows, RowsDelegate};
 use super::style;
 use crate::model::Session;
 use crate::model::hooks::Level;
 use crate::model::ls_colors::NameStyles;
-use crate::model::paint::{Painted, Style as TermStyle};
+use crate::model::paint::{Painted, Spans, Style as TermStyle};
 use crate::model::session::{Effect, Event, slider_value};
 use crate::model::size::Size;
 use crate::model::text;
 use crate::model::tree::TreeNode;
 use crate::model::widget::{ChartKind, Kind, LabelPlacement, MenuItem, Variant, Widget};
 use crate::model::{ansi, syntax};
-use crate::runtime::{CallRequest, Launch, WindowSettings};
+use crate::runtime::{CallError, CallRequest, Launch, WindowSettings};
 
 /// Key context of the window, for key bindings.
 const KEY_CONTEXT: &str = "NuGui";
@@ -117,6 +117,29 @@ impl TreeColors {
     }
 }
 
+/// Hooks the user started that haven't finished, for the busy popup.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct HookCount(usize);
+
+impl HookCount {
+    /// Count a hook that started. `true` when it is the only one running,
+    /// so the wait before the busy popup starts now.
+    fn start(&mut self) -> bool {
+        self.0 += 1;
+        self.0 == 1
+    }
+
+    /// Count a hook that finished. `true` when none are left running.
+    fn finish(&mut self) -> bool {
+        self.0 = self.0.saturating_sub(1);
+        self.0 == 0
+    }
+
+    fn any(self) -> bool {
+        self.0 > 0
+    }
+}
+
 /// Which session callback a closure result goes to.
 enum Pending {
     /// `busy`: a one-off action started it (a click, Enter, a key bind, a
@@ -145,27 +168,40 @@ struct PaintedText {
     key: PaintKey,
     text: SharedString,
     highlights: Rc<[(Range<usize>, HighlightStyle)]>,
-    /// `1` to the number of lines, one a line, for `--line-numbers`.
-    gutter: SharedString,
+    /// `1` to the number of lines, one a line, for `--line-numbers`; `None`
+    /// without it.
+    gutter: Option<SharedString>,
 }
 
 impl PaintedText {
-    fn plain(key: PaintKey, text: String) -> Self {
+    /// `text` drawn plain, with a gutter when `numbered`.
+    fn plain(key: PaintKey, text: String, numbered: bool) -> Self {
         Self {
             key,
-            gutter: line_numbers(&text),
+            gutter: numbered.then(|| line_numbers(&text)),
             text: text.into(),
             highlights: Rc::new([]),
         }
     }
 
-    fn new(key: PaintKey, painted: Painted, theme: &gpui::component::Theme) -> Self {
-        Self {
-            key,
-            highlights: style::highlights(&painted.spans, theme).into(),
-            gutter: line_numbers(&painted.text),
-            text: painted.text.into(),
+    /// Text that came with its colors (ANSI escapes).
+    fn colored(key: PaintKey, painted: Painted, numbered: bool, theme: &Theme) -> Self {
+        let (text, spans) = painted.into_parts();
+        let mut colored = Self::plain(key, text, numbered);
+        colored.paint(None, &spans, theme);
+        colored
+    }
+
+    /// Take colors that arrived for this text: `spans` over `text`, or over
+    /// the text already shown when `text` is `None`. The gutter is rebuilt
+    /// only when the colored text differs from what is shown.
+    fn paint(&mut self, text: Option<String>, spans: &Spans, theme: &Theme) {
+        if let Some(text) = text
+            && self.text.as_ref() != text.as_str()
+        {
+            *self = Self::plain(self.key, text, self.gutter.is_some());
         }
+        self.highlights = style::highlights(spans, theme).into();
     }
 
     fn styled(&self) -> StyledText {
@@ -211,7 +247,7 @@ pub struct GuiWindow {
     painting: HashMap<String, Task<()>>,
     /// Hooks the user started that haven't finished. The busy popup shows
     /// once one has run for [`BUSY_DELAY`].
-    hooks_running: usize,
+    hooks_running: HookCount,
     busy: bool,
     busy_timer: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -239,7 +275,7 @@ impl GuiWindow {
             list_clicks: 0,
             painted: HashMap::new(),
             painting: HashMap::new(),
-            hooks_running: 0,
+            hooks_running: HookCount::default(),
             busy: false,
             busy_timer: None,
             _subscriptions: Vec::new(),
@@ -407,48 +443,51 @@ impl GuiWindow {
             self.hook_started(cx);
         }
         cx.spawn_in(window, async move |this, cx| {
+            // The session shows an error as its message.
             let result = result
                 .await
-                .unwrap_or_else(|_| Err("the shell stopped answering".to_string()));
+                .unwrap_or(Err(CallError::Gone))
+                .map_err(|err| err.to_string());
             let _ = this.update_in(cx, |this, window, cx| {
-                let (effects, busy) = match pending {
+                match pending {
                     Pending::Hook { busy } => {
+                        let effects = this.session.hook_done(result);
+                        // A hook it leads to starts before this one counts
+                        // as finished, so the busy popup stays up between.
+                        this.run_effects(effects, busy, window, cx);
                         if busy {
                             this.hook_finished();
                         }
-                        (this.session.hook_done(result), busy)
                     }
                     Pending::Source { id, generation } => {
-                        (this.session.source_done(&id, generation, result), false)
+                        let effects = this.session.source_done(&id, generation, result);
+                        this.run_effects(effects, false, window, cx);
                     }
-                };
-                this.run_effects(effects, busy, window, cx);
+                }
                 cx.notify();
             });
         })
         .detach();
     }
 
-    /// Count a hook the user started, and show the busy popup if it is
-    /// still the first one running after [`BUSY_DELAY`].
+    /// Count a hook the user started, and show the busy popup if hooks are
+    /// still running after [`BUSY_DELAY`].
     fn hook_started(&mut self, cx: &mut Context<Self>) {
-        if self.hooks_running == 0 {
+        if self.hooks_running.start() {
             self.busy_timer = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(BUSY_DELAY).await;
                 let _ = this.update(cx, |this, cx| {
-                    if this.hooks_running > 0 {
+                    if this.hooks_running.any() {
                         this.busy = true;
                         cx.notify();
                     }
                 });
             }));
         }
-        self.hooks_running += 1;
     }
 
     fn hook_finished(&mut self) {
-        self.hooks_running = self.hooks_running.saturating_sub(1);
-        if self.hooks_running == 0 {
+        if self.hooks_running.finish() {
             self.busy = false;
             self.busy_timer = None;
         }
@@ -688,8 +727,8 @@ impl GuiWindow {
                 Kind::Table(opts) => {
                     let on_check = self.on_check(&id, cx);
                     let multi = opts.multi;
-                    let colors = self.session.file_colors.clone();
-                    let types = self.session.type_colors.clone();
+                    let colors = self.session.file_colors().cloned();
+                    let types = self.session.type_colors().clone();
                     let state = cx.new(|cx| {
                         let rows = RowsDelegate::new(multi, Some(on_check), colors, types);
                         TableState::new(rows, window, cx)
@@ -728,7 +767,7 @@ impl GuiWindow {
                 Kind::List(opts) => {
                     let on_check = self.on_check(&id, cx);
                     let multi = opts.multi;
-                    let colors = self.session.file_colors.clone();
+                    let colors = self.session.file_colors().cloned();
                     let state = cx.new(|cx| {
                         ListState::new(
                             ItemsDelegate::new(multi, Some(on_check), colors),
@@ -770,7 +809,7 @@ impl GuiWindow {
                 Kind::Tree(opts) => {
                     let state = cx.new(|cx| TreeState::new(cx));
                     // Only a walk's nodes are files; a data tree's are keys.
-                    let colors = match (&opts.walk, &self.session.file_colors) {
+                    let colors = match (&opts.walk, self.session.file_colors()) {
                         (Some(_), Some(files)) => {
                             TreeColors::Files(Rc::new(RefCell::new(NameStyles::new(files.clone()))))
                         }
@@ -823,7 +862,7 @@ impl GuiWindow {
         )
     }
 
-    /// The text each item of a select, radio or list shows.
+    /// The text each item of a select or radio shows.
     fn item_texts(&self, w: &Widget) -> Vec<String> {
         let display = match &w.kind {
             Kind::Select(o) | Kind::Radio(o) | Kind::List(o) => o.display.clone(),
@@ -886,17 +925,25 @@ impl GuiWindow {
                     state.update(cx, |s, cx| s.set_value(v as f32, window, cx));
                 }
                 Control::Table(state) => {
-                    let rows = self.session.rows(&id);
-                    let visible = self.session.visible(&id);
+                    // A checkbox toggle changes only the value; the rows
+                    // are reloaded when they or the search change.
+                    let rows = rows_changed.then(|| self.session.rows(&id));
+                    let visible = rows.as_deref().map(|r| self.session.visible_of(&id, r));
                     let columns = match &widget.kind {
-                        Kind::Table(o) => o.columns.clone(),
+                        Kind::Table(o) => o.columns.as_deref(),
                         _ => None,
                     };
-                    let config = self.session.config.clone();
+                    let path_columns = self.session.path_columns(&id);
+                    let config = &self.session.config;
                     state.update(cx, |t, cx| {
                         let d = t.delegate_mut();
-                        if rows_changed {
-                            d.load(&rows, &visible, columns.as_deref(), &config, font_size);
+                        if let (Some(all), Some(visible)) = (&rows, &visible) {
+                            d.load(
+                                Rows::new(all, visible, path_columns),
+                                columns,
+                                config,
+                                font_size,
+                            );
                         }
                         d.checked = selection.checked.clone();
                         t.refresh(cx);
@@ -912,24 +959,19 @@ impl GuiWindow {
                     });
                 }
                 Control::List(state) => {
-                    let items = self.item_texts(&widget);
-                    let visible = self.session.visible(&id);
-                    let rows = self.session.rows(&id);
+                    let rows = rows_changed.then(|| self.session.rows(&id));
+                    let visible = rows.as_deref().map(|r| self.session.visible_of(&id, r));
                     let display = match &widget.kind {
-                        Kind::List(o) => o.display.clone(),
+                        Kind::List(o) => o.display.as_deref(),
                         _ => None,
                     };
+                    let path_columns = self.session.path_columns(&id);
+                    let config = &self.session.config;
                     state.update(cx, |l, cx| {
                         let d = l.delegate_mut();
-                        d.items = visible
-                            .iter()
-                            .filter_map(|i| items.get(*i).cloned())
-                            .collect();
-                        d.files = visible
-                            .iter()
-                            .map(|i| rows.get(*i).and_then(|r| d.file_of(r, display.as_deref())))
-                            .collect();
-                        d.source = visible.clone();
+                        if let (Some(all), Some(visible)) = (&rows, &visible) {
+                            d.load(Rows::new(all, visible, path_columns), display, config);
+                        }
                         d.checked = selection.checked.clone();
                         let position = selection
                             .highlight
@@ -942,13 +984,13 @@ impl GuiWindow {
                 Control::Tree(state, colors) if rows_changed => {
                     let nodes = self.session.tree(&id);
                     if let TreeColors::Values(values) = colors {
-                        let types = &self.session.type_colors;
+                        let types = self.session.type_colors();
                         let mut values = values.borrow_mut();
                         values.clear();
                         let mut stack: Vec<&TreeNode> = nodes.iter().collect();
                         while let Some(node) = stack.pop() {
                             if let (Some(at), Some(style)) =
-                                (node.value_at, node.shown().and_then(|v| types.style(v)))
+                                (node.value_at(), node.shown().and_then(|v| types.style(v)))
                             {
                                 values.insert(node.path.clone().into(), (at, style));
                             }
@@ -1216,9 +1258,8 @@ impl GuiWindow {
             }
             Kind::Preview { line_numbers, .. } => {
                 let pending = self.session.resolved(&id).is_some_and(|r| r.pending);
-                let painted = self.paint_preview(&id, cx);
-                let numbered = *line_numbers;
-                self.text_pane(&id, &painted, pending, numbered, &theme)
+                let painted = self.paint_preview(&id, *line_numbers, cx);
+                self.text_pane(&id, &painted, pending, &theme)
             }
             Kind::Log { .. } => {
                 let rows = self.session.rows(&id);
@@ -1423,6 +1464,7 @@ impl GuiWindow {
             Kind::Tree(opts) => match self.controls.get(&id).map(|s| &s.control) {
                 Some(Control::Tree(state, colors)) => {
                     let colors = colors.clone();
+                    let backdrop = style::Backdrop::new(style::Surface::ListRow, &theme);
                     v_flex()
                         .size_full()
                         .gap_1()
@@ -1454,6 +1496,7 @@ impl GuiWindow {
                                             from,
                                             label_style,
                                             cx.theme(),
+                                            &backdrop,
                                         )))
                                 })),
                         )
@@ -1551,15 +1594,14 @@ impl GuiWindow {
             .into_any_element()
     }
 
-    /// A preview's scrolling pane. With `numbered`, line numbers run down
-    /// a gutter on the left and lines don't wrap, so each number stays
+    /// A preview's scrolling pane. When the text has a gutter, line numbers
+    /// run down it on the left and lines don't wrap, so each number stays
     /// level with its line.
     fn text_pane(
         &self,
         id: &str,
         painted: &PaintedText,
         pending: bool,
-        numbered: bool,
         theme: &gpui::component::Theme,
     ) -> AnyElement {
         let waiting = pending && painted.text.is_empty();
@@ -1579,9 +1621,9 @@ impl GuiWindow {
             .font_family(theme.mono_font_family.clone())
             .text_size(theme.mono_font_size)
             .when(pending, |d| d.text_color(theme.muted_foreground));
-        if !numbered || waiting {
+        let Some(gutter) = painted.gutter.clone().filter(|_| !waiting) else {
             return pane.child(body).into_any_element();
-        }
+        };
         pane.child(
             h_flex()
                 .items_start()
@@ -1591,7 +1633,7 @@ impl GuiWindow {
                         .flex_none()
                         .text_right()
                         .text_color(theme.muted_foreground)
-                        .child(painted.gutter.clone()),
+                        .child(gutter),
                 )
                 .child(div().flex_none().whitespace_nowrap().child(body)),
         )
@@ -1604,7 +1646,10 @@ impl GuiWindow {
     /// Nushell files go to the shell's `nu-highlight`, which bat's grammars
     /// lack and which knows the user's `color_config`. The text shows plain
     /// until its colors arrive.
-    fn paint_preview(&mut self, id: &str, cx: &mut Context<Self>) -> PaintedText {
+    ///
+    /// `numbered`: the preview has `--line-numbers`, so the text gets a
+    /// gutter.
+    fn paint_preview(&mut self, id: &str, numbered: bool, cx: &mut Context<Self>) -> PaintedText {
         let key = PaintKey {
             revision: self.session.revision(id),
             value_revision: self.session.value_revision(id),
@@ -1616,12 +1661,17 @@ impl GuiWindow {
             return painted.clone();
         }
         let text = self.session.text(id);
+        // Replacing or removing the coloring under way for the old text
+        // drops it, and the shell then skips its `nu-highlight` request.
         let painted = match ansi::parse(&text) {
-            Some(colored) => PaintedText::new(key, colored, cx.theme()),
+            Some(colored) => {
+                self.painting.remove(id);
+                PaintedText::colored(key, colored, numbered, cx.theme())
+            }
             None => {
-                let plain = PaintedText::plain(key, text.clone());
+                let plain = PaintedText::plain(key, text, numbered);
                 match self.session.preview_file(id) {
-                    Some(path) => self.highlight_file(id, key, text, &path, cx),
+                    Some(path) => self.highlight_file(id, key, plain.text.clone(), &path, cx),
                     None => {
                         self.painting.remove(id);
                     }
@@ -1639,42 +1689,47 @@ impl GuiWindow {
         &mut self,
         id: &str,
         key: PaintKey,
-        text: String,
+        text: SharedString,
         path: &Path,
         cx: &mut Context<Self>,
     ) {
         let nushell = path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("nu") || ext.eq_ignore_ascii_case("nuon"));
-        let colored: Task<Option<Painted>> = if nushell {
+        // The runs, and the text they cover when it isn't `text` itself:
+        // `nu-highlight` sends back its own copy.
+        let colored: Task<Option<(Option<String>, Spans)>> = if nushell {
             let (reply, result) = oneshot::channel();
             if self
                 .calls
                 .send(CallRequest::Highlight {
-                    source: text,
+                    source: text.to_string(),
                     reply,
                 })
                 .is_err()
             {
                 return;
             }
-            cx.background_spawn(async move { ansi::parse(&result.await.ok()?.ok()?) })
+            cx.background_spawn(async move {
+                let (text, spans) = ansi::parse(&result.await.ok()?.ok()?)?.into_parts();
+                Some((Some(text), spans))
+            })
         } else {
             let path = path.to_path_buf();
-            cx.background_spawn(async move {
-                let spans = syntax::highlight(&text, &path, key.dark)?;
-                Some(Painted { text, spans })
-            })
+            cx.background_spawn(
+                async move { Some((None, syntax::highlight(&text, &path, key.dark)?)) },
+            )
         };
         let wid = id.to_string();
         let task = cx.spawn(async move |this, cx| {
-            let Some(colored) = colored.await else {
+            let Some((text, spans)) = colored.await else {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
-                if this.painted.get(&wid).is_some_and(|p| p.key == key) {
-                    let painted = PaintedText::new(key, colored, cx.theme());
-                    this.painted.insert(wid, painted);
+                if let Some(painted) = this.painted.get_mut(&wid)
+                    && painted.key == key
+                {
+                    painted.paint(text, &spans, cx.theme());
                     cx.notify();
                 }
             });
@@ -2048,7 +2103,51 @@ fn build_menu(
 
 #[cfg(test)]
 mod tests {
-    use super::line_numbers;
+    use gpui::component::Theme;
+
+    use super::{HookCount, PaintKey, PaintedText, line_numbers};
+    use crate::model::paint::{Color, Style};
+
+    #[test]
+    fn a_hook_a_finishing_one_starts_keeps_the_window_busy() {
+        let mut hooks = HookCount::default();
+        assert!(hooks.start(), "the first starts the wait for the popup");
+        assert!(!hooks.start(), "its follow-up starts before it finishes");
+        assert!(!hooks.finish());
+        assert!(hooks.any(), "still busy between the two");
+        assert!(hooks.finish());
+        assert!(!hooks.any());
+        assert!(hooks.finish(), "an extra finish stays at none");
+    }
+
+    #[test]
+    fn a_gutter_is_built_for_line_numbers_only_and_kept_for_colors() {
+        let key = PaintKey {
+            revision: 1,
+            value_revision: 0,
+            dark: false,
+        };
+        assert!(
+            PaintedText::plain(key, "a\nb".into(), false)
+                .gutter
+                .is_none()
+        );
+
+        let theme = Theme::default();
+        let red = Style {
+            foreground: Some(Color::Red),
+            ..Style::default()
+        };
+        let mut painted = PaintedText::plain(key, "a\nb".into(), true);
+        painted.paint(None, &vec![(0..1, red)], &theme);
+        assert_eq!(painted.highlights.len(), 1);
+        assert_eq!(painted.gutter.as_deref(), Some("1\n2"));
+
+        painted.paint(Some("a\nb\nc".into()), &Vec::new(), &theme);
+        assert_eq!(painted.text.as_ref(), "a\nb\nc");
+        assert_eq!(painted.gutter.as_deref(), Some("1\n2\n3"));
+        assert!(painted.highlights.is_empty());
+    }
 
     #[test]
     fn the_gutter_numbers_every_line() {

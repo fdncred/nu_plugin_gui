@@ -167,8 +167,13 @@ def show [
 
 # `path` with the home directory written `~`, for a label.
 def tilde [path: string] {
-    if ($path | str starts-with $nu.home-dir) {
-        '~' + ($path | str substring ($nu.home-dir | str length)..)
+    let home = $nu.home-dir
+    # A folder beside home whose name starts the same (`/Users/me-old`) is
+    # not under it, so only home itself and paths below it shorten.
+    if $path == $home {
+        '~'
+    } else if ($path | str starts-with ($home + (char psep))) {
+        '~' + ($path | str substring ($home | str length)..)
     } else {
         $path
     }

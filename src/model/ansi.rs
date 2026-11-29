@@ -9,15 +9,23 @@ use vte::{Params, ParamsIter, Parser, Perform};
 
 use super::paint::{Color, Painted, Spans, Style, push_span};
 
-/// `text` with its escapes turned into styles, or `None` when it has no
+/// `text` with its escapes turned into styles.
+///
+/// # Arguments
+///
+/// * `text` - text from a closure or the shell, which may hold escapes
+///
+/// # Returns
+///
+/// The visible text and its styled runs, or `None` when `text` has no
 /// escapes and draws as it is.
 ///
 /// # Examples
 ///
 /// ```ignore
 /// let painted = parse("\x1b[1;32mok\x1b[0m done").expect("has escapes");
-/// assert_eq!(painted.text, "ok done");
-/// assert_eq!(painted.spans[0].0, 0..2);
+/// assert_eq!(painted.text(), "ok done");
+/// assert_eq!(painted.spans()[0].0, 0..2);
 /// ```
 pub fn parse(text: &str) -> Option<Painted> {
     if !text.contains('\x1b') {
@@ -34,10 +42,7 @@ pub fn parse(text: &str) -> Option<Painted> {
     let mut parser: Parser = Parser::new();
     parser.advance(&mut painter, text.as_bytes());
     painter.end_run();
-    Some(Painted {
-        text: painter.text,
-        spans: painter.spans,
-    })
+    Some(Painted::new(painter.text, painter.spans))
 }
 
 /// Collects the visible text and closes a style run at each SGR sequence.
@@ -69,14 +74,12 @@ impl Perform for Painter {
         }
     }
 
-    fn csi_dispatch(
-        &mut self,
-        params: &Params,
-        _intermediates: &[u8],
-        _ignore: bool,
-        action: char,
-    ) {
-        if action != 'm' {
+    /// Only plain SGR sequences style text. `vte` puts a private marker
+    /// (`ESC [ > 4 ; 2 m`, xterm's modifyOtherKeys) in `intermediates`, and
+    /// sets `ignore` when a sequence has more parameters than it keeps;
+    /// terminals don't read either as colors.
+    fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: char) {
+        if action != 'm' || ignore || !intermediates.is_empty() {
             return;
         }
         self.end_run();
@@ -202,7 +205,7 @@ mod tests {
     #[test]
     fn sgr_colors_become_styles_and_escapes_go() {
         let painted = parse("\x1b[1;32mok\x1b[0m and \x1b[31mbad\x1b[m.").expect("escapes");
-        assert_eq!(painted.text, "ok and bad.");
+        assert_eq!(painted.text(), "ok and bad.");
         let bold_green = Style {
             foreground: Some(Color::Green),
             font_style: FontStyle {
@@ -212,8 +215,8 @@ mod tests {
             ..Style::default()
         };
         assert_eq!(
-            painted.spans,
-            vec![(0..2, bold_green), (7..10, fg(Color::Red))]
+            painted.spans(),
+            &vec![(0..2, bold_green), (7..10, fg(Color::Red))]
         );
     }
 
@@ -225,10 +228,10 @@ mod tests {
             "\x1b[48;5;186;38;5;16me\x1b[0m"
         ))
         .expect("escapes");
-        assert_eq!(painted.text, "abcde");
+        assert_eq!(painted.text(), "abcde");
         assert_eq!(
-            painted.spans,
-            vec![
+            painted.spans(),
+            &vec![
                 (0..1, fg(Color::Fixed(81))),
                 (1..2, fg(Color::Fixed(82))),
                 (2..3, fg(Color::RGB(1, 2, 3))),
@@ -248,9 +251,9 @@ mod tests {
     #[test]
     fn resets_undo_one_attribute_each() {
         let painted = parse("\x1b[1;3;4;91mx\x1b[22;23;24my\x1b[39mz").expect("escapes");
-        assert_eq!(painted.text, "xyz");
-        assert_eq!(painted.spans[1], (1..2, fg(Color::BrightRed)));
-        assert_eq!(painted.spans.len(), 2, "z is plain");
+        assert_eq!(painted.text(), "xyz");
+        assert_eq!(painted.spans()[1], (1..2, fg(Color::BrightRed)));
+        assert_eq!(painted.spans().len(), 2, "z is plain");
     }
 
     #[test]
@@ -258,22 +261,29 @@ mod tests {
         // `ls` writes OSC 8 links when `clickable_links` is on.
         let painted = parse("\x1b]8;;file:///tmp/a.rs\x1b\\\x1b[36ma.rs\x1b[0m\x1b]8;;\x1b\\ end")
             .expect("escapes");
-        assert_eq!(painted.text, "a.rs end");
-        assert_eq!(painted.spans, vec![(0..4, fg(Color::Cyan))]);
+        assert_eq!(painted.text(), "a.rs end");
+        assert_eq!(painted.spans(), &vec![(0..4, fg(Color::Cyan))]);
     }
 
     #[test]
     fn ranges_count_bytes_of_wide_characters() {
         let painted = parse("é\x1b[35m日本\x1b[0m\r\n\tz").expect("escapes");
-        assert_eq!(painted.text, "é日本\n\tz");
-        let (range, _) = &painted.spans[0];
-        assert_eq!(&painted.text[range.clone()], "日本");
+        assert_eq!(painted.text(), "é日本\n\tz");
+        let (range, _) = &painted.spans()[0];
+        assert_eq!(&painted.text()[range.clone()], "日本");
+    }
+
+    #[test]
+    fn private_sequences_ending_in_m_are_not_colors() {
+        let painted = parse("\x1b[>4;2ma\x1b[?1mb\x1b[31mc").expect("escapes");
+        assert_eq!(painted.text(), "abc");
+        assert_eq!(painted.spans(), &vec![(2..3, fg(Color::Red))]);
     }
 
     #[test]
     fn cursor_moves_are_dropped() {
         let painted = parse("a\x1b[2Kb\x1b[1Ac").expect("escapes");
-        assert_eq!(painted.text, "abc");
-        assert!(painted.spans.is_empty());
+        assert_eq!(painted.text(), "abc");
+        assert!(painted.spans().is_empty());
     }
 }

@@ -65,9 +65,18 @@ fn to_style(style: highlighting::Style) -> Style {
     out
 }
 
-/// Colored runs covering `text`, the start of the file at `path`, for a
-/// dark or light window. `None` when no grammar knows the file, or a line
-/// is too long to be worth it.
+/// Colored runs covering `text`, the start of the file at `path`.
+///
+/// # Arguments
+///
+/// * `text` - the start of the file, as the preview shows it
+/// * `path` - the file, whose name picks the grammar
+/// * `dark` - whether the window is dark, which picks the colors
+///
+/// # Returns
+///
+/// The runs, or `None` when no grammar knows the file, or a line is too
+/// long to be worth it.
 ///
 /// # Examples
 ///

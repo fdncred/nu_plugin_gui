@@ -42,6 +42,9 @@ png = "0.18.1"
 # say it has no native handle.
 raw-window-handle = "0.6.2"
 serde = { version = "1.0.229", features = ["derive"] }
+# The errors a `gui run` call thread answers a window with. Already in the
+# tree through nu-protocol.
+thiserror = "2.0.21"
 # File previews: grammars and themes for syntax highlighting, in pure Rust,
 # as fffinder has them. two-face adds bat's grammars (TOML, INI, CSV, ...);
 # it is the version gpui-component's `syntect` feature uses, so one copy of

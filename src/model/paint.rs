@@ -17,8 +17,31 @@ pub type Spans = Vec<(Range<usize>, Style)>;
 /// Text with the styles to draw it in.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Painted {
-    pub text: String,
-    pub spans: Spans,
+    text: String,
+    spans: Spans,
+}
+
+impl Painted {
+    /// `text` drawn in `spans`, which are byte ranges into it, in order and
+    /// not overlapping.
+    pub fn new(text: String, spans: Spans) -> Self {
+        Self { text, spans }
+    }
+
+    /// The text, without escapes.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// The styled runs of [`Painted::text`].
+    pub fn spans(&self) -> &Spans {
+        &self.spans
+    }
+
+    /// The text and its runs, moved out instead of copied.
+    pub fn into_parts(self) -> (String, Spans) {
+        (self.text, self.spans)
+    }
 }
 
 /// Add a run to `spans`, joined to the previous run when it continues it in

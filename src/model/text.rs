@@ -128,8 +128,18 @@ pub fn preview_text(row: &Value, cwd: &Path, max_bytes: usize, config: &Config) 
     block_text(row, config)
 }
 
-/// The file `gui preview` shows the text of for `row`: the one the row
-/// names, when it is a file.
+/// The file `gui preview` shows the text of for `row`.
+///
+/// # Arguments
+///
+/// * `row` - what the preview shows: a path, or a row with a `path` or
+///   `name` column
+/// * `cwd` - the shell's directory, which relative names are under
+///
+/// # Returns
+///
+/// The file the row names, or `None` when it names no file (nothing, a
+/// folder, or a path that isn't there).
 pub fn preview_file(row: &Value, cwd: &Path) -> Option<PathBuf> {
     let path = resolve_path(cwd, &path_of(row)?);
     path.is_file().then_some(path)
