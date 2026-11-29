@@ -167,6 +167,9 @@ pub enum Kind {
     },
     Preview {
         max_bytes: usize,
+        /// Number the lines, which then don't wrap.
+        #[serde(default)]
+        line_numbers: bool,
     },
     Log {
         max_lines: usize,

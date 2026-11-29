@@ -2,14 +2,14 @@ use nu_plugin::{EngineInterface, EvaluatedCall, PluginCommand};
 use nu_protocol::{Example, LabeledError, PipelineData, Signature, SyntaxShape, Value};
 
 use super::{Build, builder, closure_flag, hook_flag, input_flags};
-use crate::GpuiPlugin;
+use crate::GuiPlugin;
 use crate::model::Kind;
 
 /// `gui checkbox`: an on/off box with a label.
 pub struct GuiCheckbox;
 
 impl PluginCommand for GuiCheckbox {
-    type Plugin = GpuiPlugin;
+    type Plugin = GuiPlugin;
 
     fn name(&self) -> &str {
         "gui checkbox"
@@ -46,7 +46,7 @@ impl PluginCommand for GuiCheckbox {
 
     fn run(
         &self,
-        _plugin: &GpuiPlugin,
+        _plugin: &GuiPlugin,
         _engine: &EngineInterface,
         call: &EvaluatedCall,
         input: PipelineData,

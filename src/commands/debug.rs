@@ -5,7 +5,7 @@ use nu_protocol::{
 
 use super::closure_arg;
 use super::run::new_session;
-use crate::GpuiPlugin;
+use crate::GuiPlugin;
 use crate::model::drive;
 use crate::model::gui_type;
 use crate::runtime;
@@ -14,7 +14,7 @@ use crate::runtime;
 pub struct GuiDebug;
 
 impl PluginCommand for GuiDebug {
-    type Plugin = GpuiPlugin;
+    type Plugin = GuiPlugin;
 
     fn name(&self) -> &str {
         "gui debug"
@@ -76,7 +76,7 @@ are ignored."
 
     fn run(
         &self,
-        _plugin: &GpuiPlugin,
+        _plugin: &GuiPlugin,
         engine: &EngineInterface,
         call: &EvaluatedCall,
         input: PipelineData,

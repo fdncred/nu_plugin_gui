@@ -1,11 +1,11 @@
 [package]
-name = "nu_plugin_gpui"
+name = "nu_plugin_gui"
 version = "0.1.0"
 authors = ["Darren Schroeder"]
 edition = "2024"
 description = "A Nushell plugin that builds desktop GUIs from composable `gui` commands, drawn with GPUI"
 license = "MIT"
-repository = "https://github.com/fdncred/nu_plugin_gpui"
+repository = "https://github.com/fdncred/nu_plugin_gui"
 readme = "README.md"
 keywords = ["nushell", "plugin", "gui", "gpui"]
 categories = ["command-line-utilities", "gui"]
@@ -19,8 +19,9 @@ nu-protocol = "0.117.0"
 # crates. It is renamed to `gpui` so GPUI paths and macro output resolve
 # through the kit. nu_plugin_to_gui uses the same setup. Its test support
 # brings GPUI's offscreen renderers, which `gui run --term` draws with, and
-# `render_to_image`, which `gui run --snapshot` uses.
-gpui = { package = "gpui-kit", version = "0.11.0", features = ["test-support"] }
+# `render_to_image`, which `gui run --snapshot` uses. `syntect` colors the
+# code blocks in `gui markdown`.
+gpui = { package = "gpui-kit", version = "0.11.0", features = ["syntect", "test-support"] }
 
 anyhow = "1.0.105"
 base64 = "0.23.1"
@@ -28,12 +29,29 @@ futures = "0.3.34"
 icy_sixel = "0.7.0"
 # The image type GPUI's offscreen renderers return; features come from GPUI.
 image = { version = "0.25.10", default-features = false }
+# File names colored as Nushell's `ls` colors them: `LS_COLORS`, or
+# Nushell's own defaults (`nu_utils::get_ls_colors`) when it isn't set. Both
+# were already in the tree through nu-protocol.
+lscolors = { version = "0.21.0", default-features = false }
+nu-utils = "0.117.0"
+# Values colored by type from `$env.config.color_config`, parsed the way
+# `table` parses it. Its nu-engine dependency is already in the tree.
+nu-color-config = "0.117.0"
 png = "0.18.1"
 # A `gui run --term` window implements GPUI's platform window, which must
 # say it has no native handle.
 raw-window-handle = "0.6.2"
 serde = { version = "1.0.229", features = ["derive"] }
+# File previews: grammars and themes for syntax highlighting, in pure Rust,
+# as fffinder has them. two-face adds bat's grammars (TOML, INI, CSV, ...);
+# it is the version gpui-component's `syntect` feature uses, so one copy of
+# the grammars serves both.
+syntect = { version = "5.3.0", default-features = false, features = ["parsing", "default-themes", "regex-fancy"] }
+two-face = { version = "0.4.5", default-features = false, features = ["syntect-fancy"] }
 typetag = "0.2.23"
+# Colors in text from closures (`nu-highlight`, `bat --color=always`):
+# a terminal's escape parser, already in the tree.
+vte = "0.14.1"
 
 [target."cfg(unix)".dependencies]
 libc = "0.2.191"

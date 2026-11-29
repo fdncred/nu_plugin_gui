@@ -7,7 +7,9 @@ use nu_protocol::{
 };
 
 use super::closure_arg;
-use crate::GpuiPlugin;
+use crate::GuiPlugin;
+use crate::model::ls_colors::FileColors;
+use crate::model::type_colors::TypeColors;
 use crate::model::widget::TableOptions;
 use crate::model::{GuiApp, Kind, Session, Widget, gui_type};
 use crate::runtime::{self, ThemeChoice, WindowSettings};
@@ -20,7 +22,7 @@ pub const DEFAULT_FONT_SIZE: f32 = 15.0;
 pub struct GuiRun;
 
 impl PluginCommand for GuiRun {
-    type Plugin = GpuiPlugin;
+    type Plugin = GuiPlugin;
 
     fn name(&self) -> &str {
         "gui run"
@@ -34,7 +36,7 @@ impl PluginCommand for GuiRun {
         "The result is {action, focused, selected, values, ...}: action is submit when a hook (or \
 Enter on a row or textbox) submitted, quit when a hook quit or the window was closed. Ctrl-C in the \
 shell closes the window. Plain data piped in is shown in a table. The theme and font size default to \
-$env.config.plugins.gpui.theme (light, dark or system) and .font_size.
+$env.config.plugins.gui.theme (light, dark or system) and .font_size.
 
 With --term the GUI is drawn in the terminal instead, with the kitty graphics protocol or sixel, and \
 the terminal's mouse and keys work it; Ctrl-C closes it. A terminal that shows neither, or no GPU to \
@@ -118,7 +120,7 @@ draw with, gets a window instead."
 
     fn run(
         &self,
-        _plugin: &GpuiPlugin,
+        _plugin: &GuiPlugin,
         engine: &EngineInterface,
         call: &EvaluatedCall,
         input: PipelineData,
@@ -225,7 +227,29 @@ pub fn new_session(
     // plugin connection when the shell is a newer nushell than this plugin's
     // crates: the config fails to decode and the engine interface hangs up.
     let config = std::sync::Arc::new(nu_protocol::Config::default());
-    Ok(Session::new(app, cwd, config, refresh))
+    let path_columns = app.path_columns.clone();
+    let mut session = Session::new(app, cwd.clone(), config, refresh);
+    // The colors come from `$env.config` read as a plain value, which decodes
+    // whatever version the shell is.
+    let shell_config = engine.get_env_var("config").ok().flatten();
+    let section = |name: &str| {
+        shell_config
+            .as_ref()
+            .and_then(|c| c.as_record().ok()?.get(name)?.as_record().ok())
+    };
+    let use_ls_colors = section("ls")
+        .and_then(|ls| ls.get("use_ls_colors")?.as_bool().ok())
+        .unwrap_or(true);
+    session.file_colors = use_ls_colors.then(|| {
+        let ls_colors = engine
+            .get_env_var("LS_COLORS")
+            .ok()
+            .flatten()
+            .and_then(|v| v.into_string().ok());
+        FileColors::new(ls_colors, cwd, path_columns)
+    });
+    session.type_colors = std::sync::Arc::new(TypeColors::new(section("color_config")));
+    Ok(session)
 }
 
 fn parse_theme(name: &str) -> Option<ThemeChoice> {
@@ -237,7 +261,7 @@ fn parse_theme(name: &str) -> Option<ThemeChoice> {
     }
 }
 
-/// `$env.config.plugins.gpui`: `{theme: light|dark|system, font_size: 15}`.
+/// `$env.config.plugins.gui`: `{theme: light|dark|system, font_size: 15}`.
 struct PluginSettings {
     theme: ThemeChoice,
     font_size: f32,
@@ -254,7 +278,7 @@ impl PluginSettings {
         };
         if let Some(v) = val.get("theme") {
             out.theme = v.as_str().ok().and_then(parse_theme).ok_or_else(|| {
-                LabeledError::new("Invalid $env.config.plugins.gpui.theme")
+                LabeledError::new("Invalid $env.config.plugins.gui.theme")
                     .with_label("use light, dark or system", v.span())
             })?;
         }
@@ -262,7 +286,7 @@ impl PluginSettings {
             let n = v.as_float().unwrap_or(0.0);
             if !(6.0..=64.0).contains(&n) {
                 return Err(
-                    LabeledError::new("Invalid $env.config.plugins.gpui.font_size")
+                    LabeledError::new("Invalid $env.config.plugins.gui.font_size")
                         .with_label("use a size from 6 to 64", v.span()),
                 );
             }

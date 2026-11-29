@@ -1,13 +1,13 @@
 use nu_plugin::{EngineInterface, EvaluatedCall, PluginCommand};
 use nu_protocol::{Category, Example, LabeledError, PipelineData, Signature, Type, Value};
 
-use crate::GpuiPlugin;
+use crate::GuiPlugin;
 
 /// `gui`: the family's help page.
 pub struct Gui;
 
 impl PluginCommand for Gui {
-    type Plugin = GpuiPlugin;
+    type Plugin = GuiPlugin;
 
     fn name(&self) -> &str {
         "gui"
@@ -54,7 +54,7 @@ Every hook gets the state record {action, event, focused, selected, values, ...}
 
     fn run(
         &self,
-        _plugin: &GpuiPlugin,
+        _plugin: &GuiPlugin,
         engine: &EngineInterface,
         call: &EvaluatedCall,
         _input: PipelineData,

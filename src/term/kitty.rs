@@ -17,7 +17,7 @@ const CHUNK: usize = 3072;
 /// The start of every temporary file name this plugin writes. Terminals
 /// only delete files in the temporary directory whose names contain
 /// `tty-graphics-protocol`.
-const TEMP_PREFIX: &str = "tty-graphics-protocol-nu_plugin_gpui-";
+const TEMP_PREFIX: &str = "tty-graphics-protocol-nu_plugin_gui-";
 
 /// How old a temporary file must be before [`sweep_temp_files`] takes it.
 /// A terminal reads its files within milliseconds, so an older one belongs

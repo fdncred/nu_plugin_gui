@@ -16,8 +16,10 @@ use nu_protocol::{Config, Record, Span, Value};
 
 use super::app::GuiApp;
 use super::hooks::{self, Level, Notice, Outcome, Update};
+use super::ls_colors::FileColors;
 use super::text;
 use super::tree::{self, TreeNode};
+use super::type_colors::TypeColors;
 use super::widget::{Kind, LabelPlacement, Widget};
 
 /// Something the user did.
@@ -136,6 +138,11 @@ pub struct Session {
     finish: Option<Finish>,
     /// Notices shown so far, for `gui debug`.
     pub notices: Vec<Notice>,
+    /// `LS_COLORS` for the file names in tables, lists and directory trees;
+    /// `None` when `$env.config.ls.use_ls_colors` is off.
+    pub file_colors: Option<FileColors>,
+    /// `color_config`'s colors for values by type, and for table headers.
+    pub type_colors: Arc<TypeColors>,
 }
 
 impl Session {
@@ -170,6 +177,8 @@ impl Session {
             last_selectable: None,
             finish: None,
             notices: Vec::new(),
+            file_colors: None,
+            type_colors: Arc::default(),
         }
     }
 
@@ -278,6 +287,20 @@ impl Session {
                 None => text::block_text(&r.value, &self.config),
             })
             .unwrap_or_default()
+    }
+
+    /// The file a preview shows the text of, so the view can pick its
+    /// grammar. `None` when the preview runs a closure, a hook set its
+    /// text, or the row names no file.
+    pub fn preview_file(&self, id: &str) -> Option<PathBuf> {
+        let w = self.widget(id)?;
+        if !matches!(w.kind, Kind::Preview { .. })
+            || w.source.is_some()
+            || matches!(self.values.get(id), Some(Value::String { .. }))
+        {
+            return None;
+        }
+        text::preview_file(&self.input_for(w), &self.cwd)
     }
 
     /// The nodes of a tree widget.
@@ -783,6 +806,7 @@ impl Session {
             return self.current_of(from);
         }
         if matches!(w.kind, Kind::Preview { .. })
+            && w.data.is_none()
             && let Some(src) = self.default_preview_source(&w.id)
         {
             return self.current_of(&src);
@@ -912,7 +936,7 @@ impl Session {
                     .map(|p| Value::string(p, span))
                     .unwrap_or(input),
             },
-            Kind::Preview { max_bytes } => Value::string(
+            Kind::Preview { max_bytes, .. } => Value::string(
                 text::preview_text(&input, &self.cwd, *max_bytes, &self.config),
                 span,
             ),
@@ -992,6 +1016,7 @@ impl Session {
                 w.id != id
                     && (w.from.as_deref() == Some(id)
                         || (w.from.is_none()
+                            && w.data.is_none()
                             && matches!(w.kind, Kind::Preview { .. })
                             && self.default_preview_source(&w.id).as_deref() == Some(id)))
             })

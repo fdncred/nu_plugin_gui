@@ -2,14 +2,14 @@ use nu_plugin::{EngineInterface, EvaluatedCall, PluginCommand};
 use nu_protocol::{Example, LabeledError, PipelineData, Signature};
 
 use super::{Build, builder, data_flags, text_and_source, text_or_source};
-use crate::GpuiPlugin;
+use crate::GuiPlugin;
 use crate::model::Kind;
 
 /// `gui image`: a picture from a file.
 pub struct GuiImage;
 
 impl PluginCommand for GuiImage {
-    type Plugin = GpuiPlugin;
+    type Plugin = GuiPlugin;
 
     fn name(&self) -> &str {
         "gui image"
@@ -50,7 +50,7 @@ Relative paths are relative to the current directory. URLs are not loaded."
 
     fn run(
         &self,
-        _plugin: &GpuiPlugin,
+        _plugin: &GuiPlugin,
         _engine: &EngineInterface,
         call: &EvaluatedCall,
         input: PipelineData,

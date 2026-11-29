@@ -1,19 +1,26 @@
 //! GPUI delegates for the data widgets: rows for `gui table`, items for
 //! `gui list`. Both hold display text for the visible rows plus each row's
 //! index in the widget's full data, which is what the session works in.
+//! File names in them are drawn in their `LS_COLORS`, looked up the first
+//! time a row is drawn; a table's other cells and its headers take
+//! `color_config`'s colors, as `table` draws them.
 
 use std::collections::BTreeSet;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::component::checkbox::Checkbox;
 use gpui::component::list::{ListDelegate, ListItem, ListState};
 use gpui::component::table::{Column, ColumnSort, TableDelegate, TableState};
-use gpui::component::{IndexPath, h_flex};
+use gpui::component::{ActiveTheme as _, IndexPath, h_flex};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{App, Context, IntoElement, ParentElement, Styled, Window, div, px};
 use nu_protocol::{Config, Value};
 
+use crate::model::ls_colors::{FileColors, FileRef, NameStyles};
 use crate::model::text;
+use crate::model::type_colors::TypeColors;
+use crate::ui::style;
 
 /// Toggle a check box: the row's index in the full data and its new state.
 pub type OnCheck = Rc<dyn Fn(usize, bool, &mut Window, &mut App)>;
@@ -31,13 +38,24 @@ pub struct RowsDelegate {
     /// The order rows arrived in, to undo a sort.
     original: Vec<usize>,
     numeric: Vec<bool>,
+    /// The file each visible row's cells name, by column, for the cells
+    /// drawn in their `LS_COLORS`. Empty when no column holds paths.
+    files: Vec<Vec<Option<FileRef>>>,
+    names: Option<NameStyles>,
+    types: Arc<TypeColors>,
     pub multi: bool,
     pub checked: BTreeSet<usize>,
     pub on_check: Option<OnCheck>,
 }
 
 impl RowsDelegate {
-    pub fn new(multi: bool, on_check: Option<OnCheck>) -> Self {
+    /// `colors` is `None` when file names are drawn plain.
+    pub fn new(
+        multi: bool,
+        on_check: Option<OnCheck>,
+        colors: Option<FileColors>,
+        types: Arc<TypeColors>,
+    ) -> Self {
         Self {
             columns: Vec::new(),
             widths: Vec::new(),
@@ -46,6 +64,9 @@ impl RowsDelegate {
             source: Vec::new(),
             original: Vec::new(),
             numeric: Vec::new(),
+            files: Vec::new(),
+            names: colors.map(NameStyles::new),
+            types,
             multi,
             checked: BTreeSet::new(),
             on_check,
@@ -88,6 +109,7 @@ impl RowsDelegate {
             .collect();
         self.source = visible.to_vec();
         self.original = (0..self.source.len()).collect();
+        self.files = self.load_files(rows, visible);
         self.numeric = (0..self.columns.len())
             .map(|c| {
                 self.raw.iter().take(50).all(|row| {
@@ -113,6 +135,38 @@ impl RowsDelegate {
                 crate::ui::style::column_width(name, &cells, font_size)
             })
             .collect();
+    }
+
+    /// The files the visible rows name, for the columns that hold paths in
+    /// the first of them.
+    fn load_files(&self, rows: &[Value], visible: &[usize]) -> Vec<Vec<Option<FileRef>>> {
+        let Some(colors) = self.names.as_ref().map(NameStyles::colors) else {
+            return Vec::new();
+        };
+        let Some(first) = visible.first().and_then(|i| rows.get(*i)) else {
+            return Vec::new();
+        };
+        let paths: Vec<bool> = self
+            .columns
+            .iter()
+            .map(|c| colors.is_path_column(c, first))
+            .collect();
+        if !paths.contains(&true) {
+            return Vec::new();
+        }
+        visible
+            .iter()
+            .filter_map(|i| rows.get(*i))
+            .map(|row| {
+                self.columns
+                    .iter()
+                    .zip(&paths)
+                    .map(|(column, is_path)| {
+                        is_path.then(|| colors.file_ref(column, row)).flatten()
+                    })
+                    .collect()
+            })
+            .collect()
     }
 
     /// Position of the row with full-data index `source` among the visible rows.
@@ -156,7 +210,7 @@ impl TableDelegate for RowsDelegate {
         row_ix: usize,
         col_ix: usize,
         _window: &mut Window,
-        _cx: &mut Context<TableState<Self>>,
+        cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         if self.multi && col_ix == 0 {
             let source = self.source.get(row_ix).copied().unwrap_or(0);
@@ -180,14 +234,33 @@ impl TableDelegate for RowsDelegate {
             .and_then(|r| r.get(c))
             .cloned()
             .unwrap_or_default();
+        let value = self.raw.get(row_ix).and_then(|r| r.get(c));
+        let file = self.files.get(row_ix).and_then(|r| r.get(c)?.as_ref());
+        let cell_style = match (&mut self.names, file) {
+            (Some(names), Some(file)) => names.style(&file.target, file.kind.as_deref()),
+            _ => value.and_then(|v| self.types.style(v)),
+        };
         div()
             .w_full()
             .truncate()
             .when(self.numeric.get(c).copied().unwrap_or(false), |d| {
                 d.text_right()
             })
-            .child(text)
+            .child(style::styled_from(text, 0, cell_style, cx.theme()))
             .into_any_element()
+    }
+
+    fn render_th(
+        &mut self,
+        col_ix: usize,
+        _window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let name = self.column(col_ix, cx).name.to_string();
+        let header = self.types.named("header");
+        div()
+            .w_full()
+            .child(style::styled_from(name, 0, header, cx.theme()))
     }
 
     fn perform_sort(
@@ -217,16 +290,32 @@ impl TableDelegate for RowsDelegate {
                 });
             }
         }
-        self.cells = order.iter().map(|i| self.cells[*i].clone()).collect();
-        self.raw = order.iter().map(|i| self.raw[*i].clone()).collect();
+        self.cells = permute(std::mem::take(&mut self.cells), &order);
+        self.raw = permute(std::mem::take(&mut self.raw), &order);
+        if !self.files.is_empty() {
+            self.files = permute(std::mem::take(&mut self.files), &order);
+        }
         self.source = order.iter().map(|i| self.source[*i]).collect();
         self.original = order.iter().map(|i| self.original[*i]).collect();
     }
 }
 
+/// `items` in `order`, where `order[i]` is the index of the item that goes
+/// at `i`. Moves the items rather than copying them.
+fn permute<T>(items: Vec<T>, order: &[usize]) -> Vec<T> {
+    let mut slots: Vec<Option<T>> = items.into_iter().map(Some).collect();
+    order
+        .iter()
+        .filter_map(|i| slots.get_mut(*i).and_then(Option::take))
+        .collect()
+}
+
 /// Items of a `gui list`.
 pub struct ItemsDelegate {
     pub items: Vec<String>,
+    /// The file each item shows, drawn in its `LS_COLORS`.
+    pub files: Vec<Option<FileRef>>,
+    names: Option<NameStyles>,
     pub source: Vec<usize>,
     pub selected: Option<IndexPath>,
     pub multi: bool,
@@ -235,15 +324,23 @@ pub struct ItemsDelegate {
 }
 
 impl ItemsDelegate {
-    pub fn new(multi: bool, on_check: Option<OnCheck>) -> Self {
+    /// `colors` is `None` when file names are drawn plain.
+    pub fn new(multi: bool, on_check: Option<OnCheck>, colors: Option<FileColors>) -> Self {
         Self {
             items: Vec::new(),
+            files: Vec::new(),
+            names: colors.map(NameStyles::new),
             source: Vec::new(),
             selected: None,
             multi,
             checked: BTreeSet::new(),
             on_check,
         }
+    }
+
+    /// The file `item` shows, given the column it shows.
+    pub fn file_of(&self, item: &Value, display: Option<&str>) -> Option<FileRef> {
+        self.names.as_ref()?.colors().item_file(item, display)
     }
 
     pub fn position_of(&self, source: usize) -> Option<usize> {
@@ -262,10 +359,15 @@ impl ListDelegate for ItemsDelegate {
         &mut self,
         ix: IndexPath,
         _window: &mut Window,
-        _cx: &mut Context<ListState<Self>>,
+        cx: &mut Context<ListState<Self>>,
     ) -> Option<Self::Item> {
         let text = self.items.get(ix.row)?.clone();
         let source = self.source.get(ix.row).copied()?;
+        let file = self.files.get(ix.row).and_then(Option::as_ref);
+        let name_style = match (&mut self.names, file) {
+            (Some(names), Some(file)) => names.style(&file.target, file.kind.as_deref()),
+            _ => None,
+        };
         let mut row = h_flex().gap_2();
         if self.multi {
             let on_check = self.on_check.clone();
@@ -282,7 +384,7 @@ impl ListDelegate for ItemsDelegate {
         Some(
             ListItem::new(ix)
                 .selected(self.selected == Some(ix))
-                .child(row.child(text)),
+                .child(row.child(style::styled_from(text, 0, name_style, cx.theme()))),
         )
     }
 
@@ -294,5 +396,16 @@ impl ListDelegate for ItemsDelegate {
     ) {
         self.selected = ix;
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::permute;
+
+    #[test]
+    fn permute_moves_items_into_the_order() {
+        let items = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        assert_eq!(permute(items, &[2, 0, 1]), ["c", "a", "b"]);
     }
 }

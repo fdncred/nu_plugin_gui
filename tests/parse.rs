@@ -9,16 +9,16 @@
 
 use nu_parser::parse;
 use nu_plugin::{Plugin, PluginCommand};
-use nu_plugin_gpui::GpuiPlugin;
+use nu_plugin_gui::GuiPlugin;
 use nu_plugin_test_support::PluginTest;
 use nu_protocol::ShellError;
 use nu_protocol::engine::StateWorkingSet;
 
 #[test]
 fn every_example_parses() -> Result<(), ShellError> {
-    let t = PluginTest::new("gpui", GpuiPlugin.into())?;
+    let t = PluginTest::new("gui", GuiPlugin.into())?;
     let mut failures = Vec::new();
-    let commands: Vec<Box<dyn PluginCommand<Plugin = GpuiPlugin>>> = GpuiPlugin.commands();
+    let commands: Vec<Box<dyn PluginCommand<Plugin = GuiPlugin>>> = GuiPlugin.commands();
     for command in &commands {
         for example in command.examples() {
             let mut working_set = StateWorkingSet::new(t.engine_state());

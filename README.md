@@ -1,4 +1,4 @@
-# nu_plugin_gpui
+# nu_plugin_gui
 
 The `gui` commands build desktop windows out of Nushell pipelines, the way the `tui` commands build terminal screens. Each builder adds a widget, containers nest them, and `gui run` opens the window and returns a record when it closes. [GPUI](https://www.gpui.rs) draws it, with the widgets from [gpui-kit](https://gpui-kit.com).
 
@@ -14,8 +14,8 @@ Double-click a row and the window closes and hands that row to the rest of the p
 
 ```nu
 cargo install --path .
-plugin add ~/.cargo/bin/nu_plugin_gpui
-plugin use gpui
+plugin add ~/.cargo/bin/nu_plugin_gui
+plugin use gui
 ```
 
 The plugin builds against the 0.117.0 Nushell crates. So far it has only run on macOS. It passes clippy on Windows and hasn't been built on Linux yet. Linux needs `libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev` on Debian and Ubuntu, and `build.rs` names any that are missing.
@@ -85,7 +85,7 @@ The terminal has to show kitty graphics, as kitty, Ghostty, WezTerm, iTerm2 and 
 | `gui image` | An image file |
 | `gui progress` | A progress bar |
 | `gui separator` | A dividing line with an optional caption |
-| `gui preview` | The file or value behind the highlighted row of a table, tree or list |
+| `gui preview` | The file or value behind the highlighted row of a table, tree or list, or its own `--data`. `--line-numbers` numbers the lines |
 | `gui log` | Lines of text, newest at the bottom |
 | `gui chart` | A bar, line, area or pie chart |
 | `gui button` | A button that runs a hook |
@@ -129,7 +129,7 @@ Buttons, `--on-change`, `--on-select`, `--on-submit`, `gui bind`, menu items and
 | `{action: notify, message: string, level?: info\|success\|warning\|error}` | Shows a toast. It can carry `values`, `data` and `title` too |
 | anything else | Replaces the pipeline data, so every widget showing it redraws |
 
-A hook that fails shows its error in a red toast, and the window stays open.
+A hook that fails shows its error in a red toast, and the window stays open. A hook started by a click, Enter or a double-click, a key bind, a menu item or a check box that runs longer than 0.3 seconds puts a "Working…" popup over the window until it returns, which also keeps clicks from queueing more hooks behind it. Hooks that run as you type, drag a slider or move through rows, and `--refresh` hooks, run without it.
 
 ```nu
 gui label 0 --id count --size h1
@@ -170,6 +170,25 @@ Enter in a one-line textbox submits the window with its text. So does a double-c
 
 Ticking a box also highlights its row, so one click runs `--on-select` twice. The first run has `event.kind` set to `check`, an up-to-date `checked`, and the old highlighted row in `row`.
 
+## Colors
+
+The window draws data in the colors Nushell gives it in the terminal:
+
+- **File names** in `LS_COLORS`, or Nushell's own defaults when it isn't set, as `ls` colors them. That covers the columns pipeline metadata marks as paths (`ls` marks `name`), a `name` column beside a `type` column, list items that show one of those, and every node of `gui tree --walk`. `$env.config.ls.use_ls_colors = false` turns it off.
+- **Values by type** in `$env.config.color_config`, as `table` draws them: table cells, the values in a data tree's `key: value` labels, and table headers in `header`. An entry that is a closure is skipped.
+- **Files in a preview** by their syntax, with bat's grammars and a theme that matches the window. Nushell files (`.nu`, `.nuon`) go through the shell's own `nu-highlight`.
+- **ANSI escapes** in a preview, label, log or status line, so `nu-highlight`, `ansi` and `bat --color=always` keep their colors.
+- **Code blocks** in `gui markdown`, by their fence's language.
+
+The terminal's red, green, yellow, blue, magenta and cyan come from the window's theme. Any other color that wouldn't stand out against what it's drawn on (less than 3:1 contrast) is made just dark or light enough that it does, keeping its hue, since `LS_COLORS` and `color_config` are usually picked for a dark terminal.
+
+```nu
+ls examples | gui split [(gui table --columns [name size]) (gui preview --line-numbers)] | gui run
+ps | gui split [(gui table --columns [pid name]) (gui preview {|p| $p | to nuon --indent 2 | nu-highlight })] | gui run
+```
+
+![demo regex in the light theme: capture groups lit in their own colors beside a table of the matches](docs/screenshots/regex.png)
+
 ## Keys
 
 `gui bind` and menu `key` fields take chords like `cmd-s`, `ctrl+r`, `alt-shift-x`, `f5` or `escape`. `cmd` is the Command key on macOS and the Windows or Super key elsewhere. Cmd-W or Ctrl-W closes the window unless a bind takes it.
@@ -177,7 +196,7 @@ Ticking a box also highlights its row, so one click runs `--on-select` twice. Th
 ## Configuration
 
 ```nu
-$env.config.plugins.gpui = {
+$env.config.plugins.gui = {
     theme: system   # light, dark or system
     font_size: 15   # base size in pixels, 6 to 64
 }
@@ -188,14 +207,14 @@ $env.config.plugins.gpui = {
 ## Limits
 
 - A builder reads its whole input before it returns, because a plugin can't pass an unread stream on to the next command. A list stream stops at 100,000 rows without a warning. A slow or endless stream like `^tail -f log.txt | gui log` blocks until it ends, so return new data from `gui run --refresh` to keep a widget growing.
-- Values print with Nushell's default config. Asking the shell for its config breaks the plugin connection when the shell is newer than the plugin's crates.
+- Values print with Nushell's default config, so dates and file sizes use the default formats. Asking the shell for its config breaks the plugin connection when the shell is newer than the plugin's crates. Colors come from `$env.config` read as a plain value, which doesn't have that problem.
 - Images load from files, not URLs.
 - Recent Nushell parses Markdown in `open README.md`. Use `open --raw README.md | gui markdown`.
 - `gui tree --walk` reads at most 10,000 entries.
 
 ## Demos
 
-`examples/demos.nu` has ten utilities, from a yes-or-no question up to a system dashboard, plus smaller demos of single features. Load them with `use examples/demos.nu *`.
+`examples/demos.nu` has eleven utilities, from a yes-or-no question up to a system dashboard, plus smaller demos of single features. Load them with `use examples/demos.nu *`.
 
 <p>
   <img src="docs/screenshots/disk.png" width="49%" alt="demo disk: a chart and a table of what takes up a folder">
@@ -209,7 +228,8 @@ $env.config.plugins.gpui = {
 | `demo confirm 'Delete it?'` | A yes-or-no question that returns a bool |
 | `ls \| demo pick` | Pick a row, or several with `--multi`, from anything piped in |
 | `demo convert 1.5 GiB` | A file size in every unit, as you type |
-| `demo env` | Environment variables, filtered, with each value shown whole |
+| `demo env` | Environment variables, filtered, with each value shown whole and closures as their source |
+| `open --raw Cargo.toml \| demo regex` | `explore regex` rebuilt: matches and capture groups lit as you type, a quick reference, and the pattern returned |
 | `demo disk ~/Downloads` | What takes up a folder, as a chart and a table you can walk into |
 | `demo timer 25` | A countdown with a toast at zero |
 | `demo git` | Stage and unstage files with their diffs beside them |
@@ -218,11 +238,13 @@ $env.config.plugins.gpui = {
 | `demo dashboard` | Memory, CPU per core, processes, disks and network, refreshing itself |
 | `demo files`, `form`, `counter`, `clock`, `procs`, `config`, `tour` | One feature each |
 
-The ten utilities take `--term` to draw in the terminal and `--events` to run without a window. `examples/test-demos.nu` uses `--events` to check each one:
+The eleven utilities take `--term` to draw in the terminal and `--events` to run without a window. `examples/test-demos.nu` uses `--events` to check each one:
 
 ```nu
-nu --plugins '[target/release/nu_plugin_gpui]' examples/test-demos.nu
+nu --plugins '[target/release/nu_plugin_gui]' examples/test-demos.nu
 ```
+
+To save a demo's window as a picture, the way the screenshots here were drawn, set `$env.GUI_DEMO_SNAPSHOT = {path: shot.png, theme: light, size: [880 544]}` before running it. `theme` and `size` are optional.
 
 ## Tests
 

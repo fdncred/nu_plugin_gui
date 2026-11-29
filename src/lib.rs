@@ -1,4 +1,4 @@
-//! `nu_plugin_gpui`: composable `gui *` commands that build a desktop GUI,
+//! `nu_plugin_gui`: composable `gui *` commands that build a desktop GUI,
 //! drawn with GPUI.
 //!
 //! - [`commands`]: one Nushell command per file. Builders append widgets to
@@ -26,9 +26,9 @@ pub mod ui;
 use nu_plugin::{Plugin, PluginCommand};
 
 /// The plugin: every `gui` command.
-pub struct GpuiPlugin;
+pub struct GuiPlugin;
 
-impl Plugin for GpuiPlugin {
+impl Plugin for GuiPlugin {
     fn version(&self) -> String {
         env!("CARGO_PKG_VERSION").into()
     }

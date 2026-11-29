@@ -2,7 +2,7 @@ use nu_plugin::{EngineInterface, EvaluatedCall, PluginCommand};
 use nu_protocol::{Example, LabeledError, PipelineData, Signature, SyntaxShape};
 
 use super::{Build, builder, closure_flag, hook_flag};
-use crate::GpuiPlugin;
+use crate::GuiPlugin;
 use crate::model::Kind;
 use crate::model::widget::SearchOptions;
 
@@ -10,7 +10,7 @@ use crate::model::widget::SearchOptions;
 pub struct GuiSearch;
 
 impl PluginCommand for GuiSearch {
-    type Plugin = GpuiPlugin;
+    type Plugin = GuiPlugin;
 
     fn name(&self) -> &str {
         "gui search"
@@ -62,7 +62,7 @@ ignores case unless --case-sensitive. Without --for it filters every table, tree
 
     fn run(
         &self,
-        _plugin: &GpuiPlugin,
+        _plugin: &GuiPlugin,
         _engine: &EngineInterface,
         call: &EvaluatedCall,
         input: PipelineData,

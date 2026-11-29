@@ -3,12 +3,12 @@
 
 #![allow(clippy::result_large_err)]
 
-use nu_plugin_gpui::GpuiPlugin;
+use nu_plugin_gui::GuiPlugin;
 use nu_plugin_test_support::PluginTest;
 use nu_protocol::{ShellError, Span, Value};
 
 fn eval(source: &str) -> Result<Value, ShellError> {
-    let mut t = PluginTest::new("gpui", GpuiPlugin.into())?;
+    let mut t = PluginTest::new("gui", GuiPlugin.into())?;
     t.eval(source)?.into_value(Span::test_data())
 }
 
@@ -57,6 +57,29 @@ fn table_selection_drives_a_preview_closure() -> Result<(), ShellError> {
           | gui debug --events [{select: t, index: 1}]).widgets.0.children.1.text",
     )?;
     assert_eq!(out, Value::test_string("two"));
+    Ok(())
+}
+
+#[test]
+fn a_previews_own_data_wins_over_the_table_it_would_follow() -> Result<(), ShellError> {
+    let out = eval(
+        "([[name event]; [a one] [b two]]
+          | gui split [(gui table --id t) (gui preview --id p --data 'its own text')]
+          | gui debug --events [{select: t, index: 1}]).widgets.0.children.1.text",
+    )?;
+    assert_eq!(out, Value::test_string("its own text"));
+    Ok(())
+}
+
+#[test]
+fn a_hook_sets_a_previews_text_and_a_selection_keeps_it() -> Result<(), ShellError> {
+    let out = eval(
+        "([[name]; [a] [b]]
+          | gui split [(gui table --id t) (gui preview --id p --data start)]
+          | gui textbox --id q --on-change {|s| {action: update, values: {p: $'typed ($s.values.q)'}} }
+          | gui debug --events [{change: q, value: x} {select: t, index: 1}]).widgets.0.children.1.text",
+    )?;
+    assert_eq!(out, Value::test_string("typed x"));
     Ok(())
 }
 

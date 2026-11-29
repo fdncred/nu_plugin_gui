@@ -128,6 +128,13 @@ pub fn preview_text(row: &Value, cwd: &Path, max_bytes: usize, config: &Config) 
     block_text(row, config)
 }
 
+/// The file `gui preview` shows the text of for `row`: the one the row
+/// names, when it is a file.
+pub fn preview_file(row: &Value, cwd: &Path) -> Option<PathBuf> {
+    let path = resolve_path(cwd, &path_of(row)?);
+    path.is_file().then_some(path)
+}
+
 /// `name` relative to `cwd`, unless it is absolute. A leading `~` is the
 /// home directory.
 pub fn resolve_path(cwd: &Path, name: &str) -> PathBuf {
@@ -200,6 +207,27 @@ mod tests {
         ]));
         assert_eq!(columns_of(&rows), ["value"]);
         assert_eq!(cell(&rows[1], "value"), Some(&Value::test_int(2)));
+    }
+
+    #[test]
+    fn a_preview_names_a_file_only_when_one_is_there() {
+        let cwd = std::env::temp_dir();
+        let name = format!("gui-preview-{}.txt", std::process::id());
+        std::fs::write(cwd.join(&name), "x").expect("write");
+        let mut row = Record::new();
+        row.push("name", Value::test_string(&name));
+        let found = preview_file(&Value::test_record(row), &cwd);
+        let _ = std::fs::remove_file(cwd.join(&name));
+        assert_eq!(found, Some(cwd.join(&name)));
+        assert_eq!(
+            preview_file(&Value::test_string("no-such-file"), &cwd),
+            None
+        );
+        assert_eq!(
+            preview_file(&Value::test_string("."), &cwd),
+            None,
+            "a folder"
+        );
     }
 
     #[test]

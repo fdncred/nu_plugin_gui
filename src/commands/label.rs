@@ -2,7 +2,7 @@ use nu_plugin::{EngineInterface, EvaluatedCall, PluginCommand};
 use nu_protocol::{Example, LabeledError, PipelineData, Signature, SyntaxShape};
 
 use super::{Build, builder, data_flags, text_and_source, text_or_source};
-use crate::GpuiPlugin;
+use crate::GuiPlugin;
 use crate::model::Kind;
 use crate::model::widget::{LabelOptions, LabelPlacement, TextSize};
 
@@ -10,7 +10,7 @@ use crate::model::widget::{LabelOptions, LabelPlacement, TextSize};
 pub struct GuiLabel;
 
 impl PluginCommand for GuiLabel {
-    type Plugin = GpuiPlugin;
+    type Plugin = GuiPlugin;
 
     fn name(&self) -> &str {
         "gui label"
@@ -76,7 +76,7 @@ the --from widget's current value. A hook can change it with {action: update, va
 
     fn run(
         &self,
-        _plugin: &GpuiPlugin,
+        _plugin: &GuiPlugin,
         _engine: &EngineInterface,
         call: &EvaluatedCall,
         input: PipelineData,

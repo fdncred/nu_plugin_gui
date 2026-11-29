@@ -2,7 +2,7 @@ use nu_plugin::{EngineInterface, EvaluatedCall, PluginCommand};
 use nu_protocol::{Example, LabeledError, PipelineData, Signature, SyntaxShape, Value};
 
 use super::{Build, builder, closure_flag, hook_flag, input_flags, positive};
-use crate::GpuiPlugin;
+use crate::GuiPlugin;
 use crate::model::Kind;
 use crate::model::widget::TextBoxOptions;
 
@@ -10,7 +10,7 @@ use crate::model::widget::TextBoxOptions;
 pub struct GuiTextBox;
 
 impl PluginCommand for GuiTextBox {
-    type Plugin = GpuiPlugin;
+    type Plugin = GuiPlugin;
 
     fn name(&self) -> &str {
         "gui textbox"
@@ -66,7 +66,7 @@ submits the window, so `gui textbox | gui run | get selected` is a prompt."
 
     fn run(
         &self,
-        _plugin: &GpuiPlugin,
+        _plugin: &GuiPlugin,
         _engine: &EngineInterface,
         call: &EvaluatedCall,
         input: PipelineData,

@@ -5,14 +5,22 @@
 //! - [`session`]: one window's state machine, driven by the GPUI view and
 //!   by `gui debug`.
 //! - [`hooks`]: what a hook's return value means.
+//! - [`paint`]: styled text, from ANSI escapes ([`ansi`]), syntax
+//!   highlighting ([`syntax`]), `LS_COLORS` ([`ls_colors`]) and
+//!   `color_config` ([`type_colors`]).
 
+pub mod ansi;
 pub mod app;
 pub mod drive;
 pub mod hooks;
+pub mod ls_colors;
+pub mod paint;
 pub mod session;
 pub mod size;
+pub mod syntax;
 pub mod text;
 pub mod tree;
+pub mod type_colors;
 pub mod widget;
 
 pub use app::{Bind, GuiApp, gui_type};

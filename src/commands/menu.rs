@@ -3,7 +3,7 @@ use nu_protocol::engine::Closure;
 use nu_protocol::{Example, LabeledError, PipelineData, ShellError, Signature, SyntaxShape, Value};
 
 use super::{Build, builder};
-use crate::GpuiPlugin;
+use crate::GuiPlugin;
 use crate::model::Kind;
 use crate::model::widget::MenuItem;
 
@@ -11,7 +11,7 @@ use crate::model::widget::MenuItem;
 pub struct GuiMenu;
 
 impl PluginCommand for GuiMenu {
-    type Plugin = GpuiPlugin;
+    type Plugin = GuiPlugin;
 
     fn name(&self) -> &str {
         "gui menu"
@@ -53,7 +53,7 @@ is drawn inside the window, above the other widgets, on every platform."
 
     fn run(
         &self,
-        _plugin: &GpuiPlugin,
+        _plugin: &GuiPlugin,
         _engine: &EngineInterface,
         call: &EvaluatedCall,
         input: PipelineData,

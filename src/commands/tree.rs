@@ -2,7 +2,7 @@ use nu_plugin::{EngineInterface, EvaluatedCall, PluginCommand};
 use nu_protocol::{Example, LabeledError, PipelineData, Signature, SyntaxShape, Value};
 
 use super::{Build, builder, closure_arg, closure_flag, data_flags, hook_flag, source_arg};
-use crate::GpuiPlugin;
+use crate::GuiPlugin;
 use crate::model::Kind;
 use crate::model::widget::TreeOptions;
 
@@ -10,7 +10,7 @@ use crate::model::widget::TreeOptions;
 pub struct GuiTree;
 
 impl PluginCommand for GuiTree {
-    type Plugin = GpuiPlugin;
+    type Plugin = GuiPlugin;
 
     fn name(&self) -> &str {
         "gui tree"
@@ -72,7 +72,7 @@ highlighted node; with --walk the value is {name, type, size}. --walk reads at m
 
     fn run(
         &self,
-        _plugin: &GpuiPlugin,
+        _plugin: &GuiPlugin,
         _engine: &EngineInterface,
         call: &EvaluatedCall,
         input: PipelineData,

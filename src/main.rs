@@ -1,5 +1,5 @@
 use nu_plugin::{MsgPackSerializer, serve_plugin};
-use nu_plugin_gpui::{GpuiPlugin, runtime, ui};
+use nu_plugin_gui::{GuiPlugin, runtime, ui};
 
 /// GPUI has to own the main thread, so the plugin is served from a second
 /// thread. When Nushell closes the plugin (shell exit or plugin GC), that
@@ -8,7 +8,7 @@ fn main() {
     let (tx, rx) = futures::channel::mpsc::unbounded();
     runtime::install_ui_channel(tx);
     std::thread::spawn(|| {
-        serve_plugin(&GpuiPlugin, MsgPackSerializer);
+        serve_plugin(&GuiPlugin, MsgPackSerializer);
         std::process::exit(0);
     });
     ui::run(rx);

@@ -6,9 +6,13 @@
 //! those entities (tracked by the session's revision counters), and their
 //! events flow back as session [`Event`]s.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::mpsc;
+use std::time::Duration;
 
 use futures::channel::oneshot;
 use gpui::base::actions::Confirm;
@@ -27,6 +31,7 @@ use gpui::component::scroll::ScrollableElement as _;
 use gpui::component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use gpui::component::separator::Separator;
 use gpui::component::slider::{Slider, SliderEvent, SliderState};
+use gpui::component::spinner::Spinner;
 use gpui::component::switch::Switch;
 use gpui::component::tab::{Tab, TabBar};
 use gpui::component::table::{DataTable, TableEvent, TableState};
@@ -38,10 +43,10 @@ use gpui::component::{
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, FontWeight, InteractiveElement,
-    IntoElement, KeyDownEvent, KeybindingKeystroke, Keystroke, MouseDownEvent, ObjectFit,
-    ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled,
-    StyledImage as _, Subscription, Window, div, img, px, relative,
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, FontWeight, HighlightStyle,
+    InteractiveElement, IntoElement, KeyDownEvent, KeybindingKeystroke, Keystroke, MouseDownEvent,
+    ObjectFit, ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    Styled, StyledImage as _, StyledText, Subscription, Task, Window, div, img, px, relative,
 };
 use nu_protocol::{Span, Value};
 
@@ -49,15 +54,22 @@ use super::controls::{ItemsDelegate, OnCheck, RowsDelegate};
 use super::style;
 use crate::model::Session;
 use crate::model::hooks::Level;
+use crate::model::ls_colors::NameStyles;
+use crate::model::paint::{Painted, Style as TermStyle};
 use crate::model::session::{Effect, Event, slider_value};
 use crate::model::size::Size;
 use crate::model::text;
 use crate::model::tree::TreeNode;
 use crate::model::widget::{ChartKind, Kind, LabelPlacement, MenuItem, Variant, Widget};
+use crate::model::{ansi, syntax};
 use crate::runtime::{CallRequest, Launch, WindowSettings};
 
 /// Key context of the window, for key bindings.
-const KEY_CONTEXT: &str = "NuGpui";
+const KEY_CONTEXT: &str = "NuGui";
+
+/// How long a hook runs before the window says it is working. Most hooks
+/// finish well inside it, and a popup that flashes is worse than none.
+const BUSY_DELAY: Duration = Duration::from_millis(300);
 
 /// GPUI state for one control.
 enum Control {
@@ -67,7 +79,7 @@ enum Control {
     Slider(Entity<SliderState>),
     Table(Entity<TableState<RowsDelegate>>),
     List(Entity<ListState<ItemsDelegate>>),
-    Tree(Entity<TreeState>),
+    Tree(Entity<TreeState>, TreeColors),
     Log(ScrollHandle),
     /// Parsed Markdown. The state parses in the background and keeps the
     /// parsed document across renders; new text from a hook reparses it.
@@ -81,10 +93,99 @@ struct Slot {
     value_revision: u64,
 }
 
+/// How a tree's labels are colored. The tree draws its rows from a closure,
+/// so the colors are shared with it.
+#[derive(Clone)]
+enum TreeColors {
+    /// A `--walk` tree's nodes are files, in their `LS_COLORS`.
+    Files(Rc<RefCell<NameStyles>>),
+    /// A data tree's `key: value` labels, with the value in its type's
+    /// `color_config` color: by node path, where the value starts and its
+    /// style. Filled when the tree's data changes.
+    Values(Rc<RefCell<HashMap<SharedString, (usize, TermStyle)>>>),
+    Plain,
+}
+
+impl TreeColors {
+    /// Where the label of the node with `path` is colored from, and how.
+    fn of(&self, path: &SharedString) -> Option<(usize, TermStyle)> {
+        match self {
+            TreeColors::Files(names) => names.borrow_mut().style(path, None).map(|s| (0, s)),
+            TreeColors::Values(values) => values.borrow().get(path).copied(),
+            TreeColors::Plain => None,
+        }
+    }
+}
+
 /// Which session callback a closure result goes to.
 enum Pending {
-    Hook,
-    Source { id: String, generation: u64 },
+    /// `busy`: a one-off action started it (a click, Enter, a key bind, a
+    /// menu item), so the window says when it runs long. Hooks that run per
+    /// keystroke, drag step or tick, `--refresh` ones included, stay quiet.
+    Hook {
+        busy: bool,
+    },
+    Source {
+        id: String,
+        generation: u64,
+    },
+}
+
+/// What a session revision and theme a [`PaintedText`] was made for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PaintKey {
+    revision: u64,
+    value_revision: u64,
+    dark: bool,
+}
+
+/// A preview's text with its colors, kept until the text or theme changes.
+#[derive(Clone)]
+struct PaintedText {
+    key: PaintKey,
+    text: SharedString,
+    highlights: Rc<[(Range<usize>, HighlightStyle)]>,
+    /// `1` to the number of lines, one a line, for `--line-numbers`.
+    gutter: SharedString,
+}
+
+impl PaintedText {
+    fn plain(key: PaintKey, text: String) -> Self {
+        Self {
+            key,
+            gutter: line_numbers(&text),
+            text: text.into(),
+            highlights: Rc::new([]),
+        }
+    }
+
+    fn new(key: PaintKey, painted: Painted, theme: &gpui::component::Theme) -> Self {
+        Self {
+            key,
+            highlights: style::highlights(&painted.spans, theme).into(),
+            gutter: line_numbers(&painted.text),
+            text: painted.text.into(),
+        }
+    }
+
+    fn styled(&self) -> StyledText {
+        StyledText::new(self.text.clone()).with_highlights(self.highlights.iter().cloned())
+    }
+}
+
+/// The numbers of `text`'s lines, one a line, as a gutter beside it.
+fn line_numbers(text: &str) -> SharedString {
+    use std::fmt::Write as _;
+    let lines = text.lines().count().max(1);
+    // Each number takes its digits and a newline.
+    let mut gutter = String::with_capacity(lines * (lines.ilog10() as usize + 2));
+    for n in 1..=lines {
+        if n > 1 {
+            gutter.push('\n');
+        }
+        let _ = write!(gutter, "{n}");
+    }
+    gutter.into()
 }
 
 pub struct GuiWindow {
@@ -103,6 +204,16 @@ pub struct GuiWindow {
     /// of the last mouse press on a list. Only Enter and double-clicks submit.
     list_enter: bool,
     list_clicks: usize,
+    /// Colored preview text by widget id, and the highlighting under way
+    /// for each. Replacing a task drops it, so a preview that moved on to
+    /// another file stops waiting for the old one.
+    painted: HashMap<String, PaintedText>,
+    painting: HashMap<String, Task<()>>,
+    /// Hooks the user started that haven't finished. The busy popup shows
+    /// once one has run for [`BUSY_DELAY`].
+    hooks_running: usize,
+    busy: bool,
+    busy_timer: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -126,6 +237,11 @@ impl GuiWindow {
             done: false,
             list_enter: false,
             list_clicks: 0,
+            painted: HashMap::new(),
+            painting: HashMap::new(),
+            hooks_running: 0,
+            busy: false,
+            busy_timer: None,
             _subscriptions: Vec::new(),
         };
         this.chords = this.parse_chords(cx);
@@ -195,7 +311,7 @@ impl GuiWindow {
                 _ => {}
             }
         }
-        this.run_effects(start, window, cx);
+        this.run_effects(start, false, window, cx);
         this
     }
 
@@ -211,16 +327,31 @@ impl GuiWindow {
     // -----------------------------------------------------------------
 
     fn dispatch(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
+        // Only a one-off action says the window is busy. Typing, a slider
+        // drag or arrowing through rows runs a hook per step, and a popup
+        // flashing over each would get in the way of the next.
+        let busy = matches!(
+            event,
+            Event::Click(_) | Event::Submit(_) | Event::Key(_) | Event::Menu(..) | Event::Check(..)
+        );
         let effects = self.session.handle(event);
-        self.run_effects(effects, window, cx);
+        self.run_effects(effects, busy, window, cx);
         cx.notify();
     }
 
-    fn run_effects(&mut self, effects: Vec<Effect>, window: &mut Window, cx: &mut Context<Self>) {
+    /// Carry out the session's effects. `busy`: hooks among them were
+    /// started by the user (see [`Pending::Hook`]).
+    fn run_effects(
+        &mut self,
+        effects: Vec<Effect>,
+        busy: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         for effect in effects {
             match effect {
                 Effect::Hook { closure, input } => {
-                    self.eval(closure, input, Pending::Hook, window, cx)
+                    self.eval(closure, input, Pending::Hook { busy }, window, cx)
                 }
                 Effect::Source {
                     id,
@@ -272,22 +403,55 @@ impl GuiWindow {
         {
             return;
         }
+        if let Pending::Hook { busy: true } = pending {
+            self.hook_started(cx);
+        }
         cx.spawn_in(window, async move |this, cx| {
             let result = result
                 .await
                 .unwrap_or_else(|_| Err("the shell stopped answering".to_string()));
             let _ = this.update_in(cx, |this, window, cx| {
-                let effects = match pending {
-                    Pending::Hook => this.session.hook_done(result),
+                let (effects, busy) = match pending {
+                    Pending::Hook { busy } => {
+                        if busy {
+                            this.hook_finished();
+                        }
+                        (this.session.hook_done(result), busy)
+                    }
                     Pending::Source { id, generation } => {
-                        this.session.source_done(&id, generation, result)
+                        (this.session.source_done(&id, generation, result), false)
                     }
                 };
-                this.run_effects(effects, window, cx);
+                this.run_effects(effects, busy, window, cx);
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Count a hook the user started, and show the busy popup if it is
+    /// still the first one running after [`BUSY_DELAY`].
+    fn hook_started(&mut self, cx: &mut Context<Self>) {
+        if self.hooks_running == 0 {
+            self.busy_timer = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(BUSY_DELAY).await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.hooks_running > 0 {
+                        this.busy = true;
+                        cx.notify();
+                    }
+                });
+            }));
+        }
+        self.hooks_running += 1;
+    }
+
+    fn hook_finished(&mut self) {
+        self.hooks_running = self.hooks_running.saturating_sub(1);
+        if self.hooks_running == 0 {
+            self.busy = false;
+            self.busy_timer = None;
+        }
     }
 
     fn send_done(&mut self) {
@@ -509,7 +673,7 @@ impl GuiWindow {
                                 let effects = this
                                     .session
                                     .preview_value(&wid, slider_value(v.start() as f64, ints));
-                                this.run_effects(effects, window, cx);
+                                this.run_effects(effects, false, window, cx);
                                 cx.notify();
                             }
                             SliderEvent::Release(v) => this.dispatch(
@@ -524,8 +688,11 @@ impl GuiWindow {
                 Kind::Table(opts) => {
                     let on_check = self.on_check(&id, cx);
                     let multi = opts.multi;
+                    let colors = self.session.file_colors.clone();
+                    let types = self.session.type_colors.clone();
                     let state = cx.new(|cx| {
-                        TableState::new(RowsDelegate::new(multi, Some(on_check)), window, cx)
+                        let rows = RowsDelegate::new(multi, Some(on_check), colors, types);
+                        TableState::new(rows, window, cx)
                             .col_movable(false)
                             .col_selectable(false)
                             .row_header(false)
@@ -561,8 +728,13 @@ impl GuiWindow {
                 Kind::List(opts) => {
                     let on_check = self.on_check(&id, cx);
                     let multi = opts.multi;
+                    let colors = self.session.file_colors.clone();
                     let state = cx.new(|cx| {
-                        ListState::new(ItemsDelegate::new(multi, Some(on_check)), window, cx)
+                        ListState::new(
+                            ItemsDelegate::new(multi, Some(on_check), colors),
+                            window,
+                            cx,
+                        )
                     });
                     let wid = id.clone();
                     self._subscriptions.push(cx.subscribe_in(
@@ -595,8 +767,16 @@ impl GuiWindow {
                     ));
                     Control::List(state)
                 }
-                Kind::Tree(_) => {
+                Kind::Tree(opts) => {
                     let state = cx.new(|cx| TreeState::new(cx));
+                    // Only a walk's nodes are files; a data tree's are keys.
+                    let colors = match (&opts.walk, &self.session.file_colors) {
+                        (Some(_), Some(files)) => {
+                            TreeColors::Files(Rc::new(RefCell::new(NameStyles::new(files.clone()))))
+                        }
+                        (Some(_), None) => TreeColors::Plain,
+                        (None, _) => TreeColors::Values(Rc::default()),
+                    };
                     let wid = id.clone();
                     self._subscriptions.push(cx.observe_in(
                         &state,
@@ -608,7 +788,7 @@ impl GuiWindow {
                             }
                         },
                     ));
-                    Control::Tree(state)
+                    Control::Tree(state, colors)
                 }
                 Kind::Log { .. } => Control::Log(ScrollHandle::new()),
                 Kind::Markdown { .. } => {
@@ -734,11 +914,20 @@ impl GuiWindow {
                 Control::List(state) => {
                     let items = self.item_texts(&widget);
                     let visible = self.session.visible(&id);
+                    let rows = self.session.rows(&id);
+                    let display = match &widget.kind {
+                        Kind::List(o) => o.display.clone(),
+                        _ => None,
+                    };
                     state.update(cx, |l, cx| {
                         let d = l.delegate_mut();
                         d.items = visible
                             .iter()
                             .filter_map(|i| items.get(*i).cloned())
+                            .collect();
+                        d.files = visible
+                            .iter()
+                            .map(|i| rows.get(*i).and_then(|r| d.file_of(r, display.as_deref())))
                             .collect();
                         d.source = visible.clone();
                         d.checked = selection.checked.clone();
@@ -750,8 +939,22 @@ impl GuiWindow {
                         cx.notify();
                     });
                 }
-                Control::Tree(state) if rows_changed => {
+                Control::Tree(state, colors) if rows_changed => {
                     let nodes = self.session.tree(&id);
+                    if let TreeColors::Values(values) = colors {
+                        let types = &self.session.type_colors;
+                        let mut values = values.borrow_mut();
+                        values.clear();
+                        let mut stack: Vec<&TreeNode> = nodes.iter().collect();
+                        while let Some(node) = stack.pop() {
+                            if let (Some(at), Some(style)) =
+                                (node.value_at, node.shown().and_then(|v| types.style(v)))
+                            {
+                                values.insert(node.path.clone().into(), (at, style));
+                            }
+                            stack.extend(&node.children);
+                        }
+                    }
                     let expand = nodes.len() == 1;
                     let items: Vec<TreeItem> = nodes.iter().map(|n| tree_item(n, expand)).collect();
                     let path = selection.path.clone();
@@ -924,7 +1127,9 @@ impl GuiWindow {
             Kind::Label(opts) => {
                 let text = self.session.text(&id);
                 let scale = self.settings.font_size / 14.0;
-                let mut el = div().text_size(px(opts.size.px() * scale)).child(text);
+                let mut el = div()
+                    .text_size(px(opts.size.px() * scale))
+                    .child(style::ansi_text(text, &theme));
                 if opts.bold
                     || matches!(
                         opts.size,
@@ -1009,10 +1214,11 @@ impl GuiWindow {
                     None => sep.into_any_element(),
                 }
             }
-            Kind::Preview { .. } => {
+            Kind::Preview { line_numbers, .. } => {
                 let pending = self.session.resolved(&id).is_some_and(|r| r.pending);
-                let text = self.session.text(&id);
-                self.text_pane(&id, text, pending, &theme)
+                let painted = self.paint_preview(&id, cx);
+                let numbered = *line_numbers;
+                self.text_pane(&id, &painted, pending, numbered, &theme)
             }
             Kind::Log { .. } => {
                 let rows = self.session.rows(&id);
@@ -1038,7 +1244,11 @@ impl GuiWindow {
                     .track_scroll(&handle)
                     .font_family(theme.mono_font_family.clone())
                     .text_size(theme.mono_font_size)
-                    .children(lines.into_iter().map(|l| div().child(l)))
+                    .children(
+                        lines
+                            .into_iter()
+                            .map(|l| div().child(style::ansi_text(l, &theme))),
+                    )
                     .into_any_element()
             }
             Kind::Chart(opts) => self.render_chart(&id, opts, &theme),
@@ -1211,32 +1421,44 @@ impl GuiWindow {
                 _ => div().into_any_element(),
             },
             Kind::Tree(opts) => match self.controls.get(&id).map(|s| &s.control) {
-                Some(Control::Tree(state)) => v_flex()
-                    .size_full()
-                    .gap_1()
-                    .when_some(opts.title.clone(), |d, t| {
-                        d.child(div().font_semibold().child(t))
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .border_1()
-                            .border_color(theme.border)
-                            .rounded(theme.radius)
-                            .child(tree(state, |ix, entry, selected, _window, _cx| {
-                                let marker = if entry.is_folder() {
-                                    if entry.is_expanded() { "▾ " } else { "▸ " }
-                                } else {
-                                    "  "
-                                };
-                                ListItem::new(ix)
-                                    .selected(selected)
-                                    .pl(px(8. + 14. * entry.depth() as f32))
-                                    .child(format!("{marker}{}", entry.item().label))
-                            })),
-                    )
-                    .into_any_element(),
+                Some(Control::Tree(state, colors)) => {
+                    let colors = colors.clone();
+                    v_flex()
+                        .size_full()
+                        .gap_1()
+                        .when_some(opts.title.clone(), |d, t| {
+                            d.child(div().font_semibold().child(t))
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_h_0()
+                                .border_1()
+                                .border_color(theme.border)
+                                .rounded(theme.radius)
+                                .child(tree(state, move |ix, entry, selected, _window, cx| {
+                                    let marker = if entry.is_folder() {
+                                        if entry.is_expanded() { "▾ " } else { "▸ " }
+                                    } else {
+                                        "  "
+                                    };
+                                    let item = entry.item();
+                                    let (from, label_style) = colors
+                                        .of(&item.id)
+                                        .map_or((0, None), |(at, s)| (at, Some(s)));
+                                    ListItem::new(ix)
+                                        .selected(selected)
+                                        .pl(px(8. + 14. * entry.depth() as f32))
+                                        .child(h_flex().child(marker).child(style::styled_from(
+                                            item.label.to_string(),
+                                            from,
+                                            label_style,
+                                            cx.theme(),
+                                        )))
+                                })),
+                        )
+                        .into_any_element()
+                }
                 _ => div().into_any_element(),
             },
             Kind::Menu { .. } => div().into_any_element(),
@@ -1329,14 +1551,24 @@ impl GuiWindow {
             .into_any_element()
     }
 
+    /// A preview's scrolling pane. With `numbered`, line numbers run down
+    /// a gutter on the left and lines don't wrap, so each number stays
+    /// level with its line.
     fn text_pane(
         &self,
         id: &str,
-        text: String,
+        painted: &PaintedText,
         pending: bool,
+        numbered: bool,
         theme: &gpui::component::Theme,
     ) -> AnyElement {
-        div()
+        let waiting = pending && painted.text.is_empty();
+        let body = if waiting {
+            StyledText::new("loading…")
+        } else {
+            painted.styled()
+        };
+        let pane = div()
             .id(SharedString::from(id.to_string()))
             .size_full()
             .border_1()
@@ -1346,12 +1578,136 @@ impl GuiWindow {
             .overflow_scroll()
             .font_family(theme.mono_font_family.clone())
             .text_size(theme.mono_font_size)
-            .when(pending, |d| d.text_color(theme.muted_foreground))
-            .child(if pending && text.is_empty() {
-                "loading…".to_string()
-            } else {
-                text
+            .when(pending, |d| d.text_color(theme.muted_foreground));
+        if !numbered || waiting {
+            return pane.child(body).into_any_element();
+        }
+        pane.child(
+            h_flex()
+                .items_start()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_none()
+                        .text_right()
+                        .text_color(theme.muted_foreground)
+                        .child(painted.gutter.clone()),
+                )
+                .child(div().flex_none().whitespace_nowrap().child(body)),
+        )
+        .into_any_element()
+    }
+
+    /// What preview `id` shows, colored. ANSI escapes in the text give its
+    /// colors. Without them, the text of a file is highlighted by its
+    /// syntax off the UI thread, so a big file never holds up a frame;
+    /// Nushell files go to the shell's `nu-highlight`, which bat's grammars
+    /// lack and which knows the user's `color_config`. The text shows plain
+    /// until its colors arrive.
+    fn paint_preview(&mut self, id: &str, cx: &mut Context<Self>) -> PaintedText {
+        let key = PaintKey {
+            revision: self.session.revision(id),
+            value_revision: self.session.value_revision(id),
+            dark: cx.theme().is_dark(),
+        };
+        if let Some(painted) = self.painted.get(id)
+            && painted.key == key
+        {
+            return painted.clone();
+        }
+        let text = self.session.text(id);
+        let painted = match ansi::parse(&text) {
+            Some(colored) => PaintedText::new(key, colored, cx.theme()),
+            None => {
+                let plain = PaintedText::plain(key, text.clone());
+                match self.session.preview_file(id) {
+                    Some(path) => self.highlight_file(id, key, text, &path, cx),
+                    None => {
+                        self.painting.remove(id);
+                    }
+                }
+                plain
+            }
+        };
+        self.painted.insert(id.to_string(), painted.clone());
+        painted
+    }
+
+    /// Color `text`, the start of the file at `path`, in the background,
+    /// and show it in preview `id` if it still shows the same text.
+    fn highlight_file(
+        &mut self,
+        id: &str,
+        key: PaintKey,
+        text: String,
+        path: &Path,
+        cx: &mut Context<Self>,
+    ) {
+        let nushell = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("nu") || ext.eq_ignore_ascii_case("nuon"));
+        let colored: Task<Option<Painted>> = if nushell {
+            let (reply, result) = oneshot::channel();
+            if self
+                .calls
+                .send(CallRequest::Highlight {
+                    source: text,
+                    reply,
+                })
+                .is_err()
+            {
+                return;
+            }
+            cx.background_spawn(async move { ansi::parse(&result.await.ok()?.ok()?) })
+        } else {
+            let path = path.to_path_buf();
+            cx.background_spawn(async move {
+                let spans = syntax::highlight(&text, &path, key.dark)?;
+                Some(Painted { text, spans })
             })
+        };
+        let wid = id.to_string();
+        let task = cx.spawn(async move |this, cx| {
+            let Some(colored) = colored.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.painted.get(&wid).is_some_and(|p| p.key == key) {
+                    let painted = PaintedText::new(key, colored, cx.theme());
+                    this.painted.insert(wid, painted);
+                    cx.notify();
+                }
+            });
+        });
+        self.painting.insert(id.to_string(), task);
+    }
+
+    /// A popup over the window while a hook runs long: it says the window
+    /// is working and keeps clicks from piling up more hooks behind it.
+    fn busy_popup(theme: &gpui::component::Theme) -> AnyElement {
+        div()
+            .id("gui-busy")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(theme.background.opacity(0.4))
+            .occlude()
+            .child(
+                h_flex()
+                    .gap_3()
+                    .px_5()
+                    .py_3()
+                    .rounded(theme.radius)
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.popover)
+                    .text_color(theme.popover_foreground)
+                    .shadow_lg()
+                    .child(Spinner::new().color(theme.primary))
+                    .child("Working…"),
+            )
             .into_any_element()
     }
 
@@ -1553,7 +1909,11 @@ impl GuiWindow {
                 .bg(theme.secondary)
                 .text_size(px(self.settings.font_size * 0.85))
                 .text_color(theme.muted_foreground)
-                .children(texts.into_iter().map(|t| div().child(t)))
+                .children(
+                    texts
+                        .into_iter()
+                        .map(|t| div().child(style::ansi_text(t, &theme))),
+                )
                 .into_any_element(),
         )
     }
@@ -1576,6 +1936,7 @@ impl Render for GuiWindow {
         let status_bar = self.render_status_bar(cx);
         v_flex()
             .id("gui-root")
+            .relative()
             .size_full()
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus)
@@ -1586,6 +1947,7 @@ impl Render for GuiWindow {
             .children(menu_bar)
             .child(v_flex().flex_1().min_h_0().p_3().gap_2().children(body))
             .children(status_bar)
+            .when(self.busy, |d| d.child(Self::busy_popup(&theme)))
     }
 }
 
@@ -1682,4 +2044,17 @@ fn build_menu(
         }
     }
     menu
+}
+
+#[cfg(test)]
+mod tests {
+    use super::line_numbers;
+
+    #[test]
+    fn the_gutter_numbers_every_line() {
+        assert_eq!(line_numbers("a\nb\nc\n").as_ref(), "1\n2\n3");
+        assert_eq!(line_numbers("").as_ref(), "1");
+        let tall = "x\n".repeat(120);
+        assert!(line_numbers(&tall).ends_with("\n120"));
+    }
 }

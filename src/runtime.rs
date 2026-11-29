@@ -24,9 +24,9 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use futures::channel::{mpsc as async_mpsc, oneshot};
-use nu_plugin::EngineInterface;
+use nu_plugin::{EngineInterface, EvaluatedCall};
 use nu_protocol::engine::Closure;
-use nu_protocol::{LabeledError, ShellError, Span, Spanned, Value};
+use nu_protocol::{LabeledError, PipelineData, ShellError, Span, Spanned, Value};
 
 use crate::model::Session;
 use crate::term::{Output, TermEvent, TermMessage, Terminal, View};
@@ -87,6 +87,13 @@ pub enum CallRequest {
         closure: Closure,
         input: Value,
         reply: oneshot::Sender<Result<Value, String>>,
+    },
+    /// Color Nushell source with the shell's own `nu-highlight`, which
+    /// follows the user's `color_config`. The reply is the source with ANSI
+    /// escapes.
+    Highlight {
+        source: String,
+        reply: oneshot::Sender<Result<String, String>>,
     },
     /// The window closed; this is the record `gui run` returns.
     Done(Value),
@@ -177,6 +184,9 @@ pub fn run_window(
                 // The window may have closed meanwhile; then nobody waits.
                 let _ = reply.send(result);
             }
+            Ok(CallRequest::Highlight { source, reply }) => {
+                let _ = reply.send(nu_highlight(engine, source, span));
+            }
             Ok(CallRequest::Done(result)) => return Ok(result),
             Ok(CallRequest::Failed(msg)) => {
                 return Err(LabeledError::new("Can't open a window").with_label(msg, span));
@@ -210,6 +220,20 @@ pub fn eval(
     };
     engine
         .eval_closure(&closure, vec![input.clone()], Some(input))
+        .map_err(|err| error_text(&err))
+}
+
+/// `source` colored by the shell's `nu-highlight`.
+fn nu_highlight(engine: &EngineInterface, source: String, span: Span) -> Result<String, String> {
+    let decl = engine
+        .find_decl("nu-highlight")
+        .map_err(|err| error_text(&err))?
+        .ok_or_else(|| "the shell has no nu-highlight".to_string())?;
+    let input = PipelineData::value(Value::string(source, span), None);
+    engine
+        .call_decl(decl, EvaluatedCall::new(span), input, true, false)
+        .and_then(|out| out.into_value(span))
+        .and_then(Value::into_string)
         .map_err(|err| error_text(&err))
 }
 

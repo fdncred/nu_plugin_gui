@@ -2,14 +2,14 @@ use nu_plugin::{EngineInterface, EvaluatedCall, PluginCommand};
 use nu_protocol::{Example, LabeledError, PipelineData, Signature, SyntaxShape};
 
 use super::{Build, builder, closure_arg, data_flags, source_arg};
-use crate::GpuiPlugin;
+use crate::GuiPlugin;
 use crate::model::Kind;
 
 /// `gui progress`: a progress bar.
 pub struct GuiProgress;
 
 impl PluginCommand for GuiProgress {
-    type Plugin = GpuiPlugin;
+    type Plugin = GuiPlugin;
 
     fn name(&self) -> &str {
         "gui progress"
@@ -50,7 +50,7 @@ the --from value."
 
     fn run(
         &self,
-        _plugin: &GpuiPlugin,
+        _plugin: &GuiPlugin,
         _engine: &EngineInterface,
         call: &EvaluatedCall,
         input: PipelineData,

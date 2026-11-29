@@ -1,4 +1,4 @@
-# Demos for nu_plugin_gpui. Load them with `use examples/demos.nu *`, then
+# Demos for nu_plugin_gui. Load them with `use examples/demos.nu *`, then
 # run `demo files`, `demo form` and so on. Each returns what `gui run` returns.
 
 # A file browser: pick a file, see it beside the list.
@@ -12,8 +12,8 @@ export def "demo files" [dir: path = .] {
         (gui table --columns [name type size])
         (gui preview)
     ]
-    | gui label --status $env.PWD
-    | gui run --title Files
+    | gui label --status (tilde $env.PWD)
+    | show Files false null
 }
 
 # A sign-in form. Submit returns every field's value.
@@ -35,7 +35,7 @@ export def "demo form" [] {
         })
         (gui button Cancel {|| {action: quit} })
     ]
-    | gui run --title 'Sign in'
+    | show 'Sign in' false null
     | get values
 }
 
@@ -59,9 +59,21 @@ export def "demo clock" [] {
     }
 }
 
+# Every process, the biggest `column` (cpu or mem) first. `ps` can't read the
+# CPU and memory of some processes, such as another user's, and gives null;
+# those go last, with blank cells.
+def procs-by [column: string] {
+    let all = ps | select pid name cpu mem
+    let known = $all
+    | where cpu != null
+    | sort-by ([$column] | into cell-path) --reverse
+    | update cpu { math round --precision 1 }
+    $known ++ ($all | where cpu == null)
+}
+
 # Processes as a chart and a table, refreshed every two seconds.
 export def "demo procs" [] {
-    let top = {|| ps | sort-by mem -r | first 10 | select name pid mem cpu }
+    let top = {|| procs-by mem | first 10 }
     do $top
     | gui split --vertical [
         (gui chart --kind bar --x name --y mem --title 'Memory, top 10')
@@ -70,15 +82,16 @@ export def "demo procs" [] {
     | gui run --title Processes --refresh 2sec {|| do $top }
 }
 
-# Browse nested data, such as your config.
+# Browse nested data, such as your config, in your `color_config` colors:
+# values in the tree by type, and the preview as `nu-highlight` colors it.
 export def "demo config" [] {
     $env.config
     | gui split --sizes ['35%' '1fr'] [
         (gui tree --id tree)
-        (gui preview --from tree {|node| $node | to nuon --indent 2 })
+        (gui preview --from tree {|node| $node | to nuon --indent 2 --serialize | nu-highlight })
     ]
     | gui search --placeholder 'filter top-level keys'
-    | gui run --title Config
+    | show Config false null
 }
 
 # Tabs, a slider driving a label, and a menu bar.
@@ -99,7 +112,7 @@ export def "demo tour" [] {
     ]
     | gui tab Readme [(open --raw README.md | gui markdown)]
     | gui tab Files [(ls | gui table)]
-    | gui run --title Tour
+    | show Tour false null
 }
 
 # ---------------------------------------------------------------------------
@@ -110,6 +123,9 @@ export def "demo tour" [] {
 
 # Show a utility's GUI: in a window, in the terminal, or, with `events`,
 # replayed by `gui debug`. Returns what `gui run` or `gui debug` returns.
+# `$env.GUI_DEMO_SNAPSHOT = {path: x.png, theme?: light, size?: [880 544]}`
+# saves the window to that PNG, in that theme and size, and closes it. The
+# README's screenshots are drawn that way.
 def show [
     title: string
     term: bool
@@ -136,14 +152,25 @@ def show [
             error make {msg: $"($title): ($broken | str join '; ')"}
         }
         $state
-    } else if $refresh == null and $size == null {
-        $gui | gui run --title $title --term=$term
-    } else if $refresh == null {
-        $gui | gui run --title $title --term=$term --size $size
-    } else if $size == null {
-        $gui | gui run --title $title --term=$term --refresh $refresh $hook
     } else {
-        $gui | gui run --title $title --term=$term --size $size --refresh $refresh $hook
+        # A flag given null is left out, but a closure argument can't be.
+        let shot = $env.GUI_DEMO_SNAPSHOT?
+        let size = $shot.size? | default $size
+        if $hook == null {
+            $gui | gui run --title $title --term=$term --size=$size --snapshot=$shot.path? --theme=$shot.theme?
+        } else {
+            $gui
+            | gui run --title $title --term=$term --size=$size --snapshot=$shot.path? --theme=$shot.theme? --refresh=$refresh $hook
+        }
+    }
+}
+
+# `path` with the home directory written `~`, for a label.
+def tilde [path: string] {
+    if ($path | str starts-with $nu.home-dir) {
+        '~' + ($path | str substring ($nu.home-dir | str length)..)
+    } else {
+        $path
     }
 }
 
@@ -228,15 +255,26 @@ export def "demo convert" [
     try { $"($done.values.amount | str trim)($done.values.unit)" | into filesize }
 }
 
-# A value as text: strings as they are, lists one item a line.
+# A value as text: strings as they are, lists one item a line, anything else
+# as NUON. Closures show their source, as `to json --serialize` writes them.
+# `code` says the text is NUON, which `nu-highlight` can color.
 def value-text [value: any] {
     let kind = $value | describe
     if $kind == string {
-        $value
+        {text: $value, code: false}
+    } else if $kind == closure {
+        {text: (view source $value), code: true}
     } else if ($kind | str starts-with list) {
-        $value | each {|v| try { $v | into string } catch { $v | to nuon } } | str join (char nl)
+        let lines = $value | each {|v|
+            try { $v | into string } catch { $v | to nuon --serialize }
+        }
+        {text: ($lines | str join (char nl)), code: false}
     } else {
-        try { $value | to nuon --indent 2 } catch { $kind }
+        try {
+            {text: ($value | to nuon --serialize --indent 2), code: true}
+        } catch {
+            {text: $kind, code: false}
+        }
     }
 }
 
@@ -249,15 +287,229 @@ export def "demo env" [
 ] {
     let done = $env
     | transpose name value
-    | each {|v| {name: $v.name, value: (value-text $v.value)} }
+    | each {|v|
+        let shown = value-text $v.value
+        {name: $v.name, value: $shown.text, code: $shown.code}
+    }
     | sort-by name
-    | gui search --id find --for [vars] --placeholder 'Filter names and values' --focus
+    | gui search --id find --for [vars] --columns [name value] --placeholder 'Filter names and values' --focus
     | gui split --sizes ['45%' '1fr'] [
-        (gui table --id vars)
-        (gui preview --from vars {|v| $v.value })
+        (gui table --id vars --columns [name value])
+        (gui preview --from vars {|v| if $v.code { $v.value | nu-highlight } else { $v.value } })
     ]
     | gui label 'Double-click or Enter returns a variable' --status
     | show Environment $term $events --size [960 600]
+    if $done.action == submit { $done.selected | select name value }
+}
+
+# `explore regex`'s quick reference: a pattern, what it matches, and what
+# adding it puts in the pattern box.
+const REGEX_REFERENCE = [[category syntax description insert];
+    ["Anchors" "^" "Start of string/line" "^"]
+    ["Anchors" "$" "End of string/line" "$"]
+    ["Anchors" "\\b" "Word boundary" "\\b"]
+    ["Anchors" "\\B" "Not a word boundary" "\\B"]
+    ["Anchors" "\\A" "Start of string only" "\\A"]
+    ["Anchors" "\\z" "End of string only" "\\z"]
+    ["Anchors" "\\Z" "End before trailing newlines" "\\Z"]
+    ["Anchors" "\\G" "Where previous match ended" "\\G"]
+    ["Character Classes" "." "Any character except newline" "."]
+    ["Character Classes" "\\O" "Any character including newline" "\\O"]
+    ["Character Classes" "\\d" "Digit [0-9]" "\\d"]
+    ["Character Classes" "\\D" "Not a digit [^0-9]" "\\D"]
+    ["Character Classes" "\\w" "Word character [a-zA-Z0-9_]" "\\w"]
+    ["Character Classes" "\\W" "Not a word character" "\\W"]
+    ["Character Classes" "\\s" "Whitespace character" "\\s"]
+    ["Character Classes" "\\S" "Not a whitespace character" "\\S"]
+    ["Character Classes" "\\h" "Hex digit [0-9A-Fa-f]" "\\h"]
+    ["Character Classes" "\\H" "Not a hex digit" "\\H"]
+    ["Character Classes" "[abc]" "Any of a, b, or c" "[abc]"]
+    ["Character Classes" "[^abc]" "Not a, b, or c" "[^abc]"]
+    ["Character Classes" "[a-z]" "Character range a-z" "[a-z]"]
+    ["Character Classes" "[A-Z]" "Character range A-Z" "[A-Z]"]
+    ["Character Classes" "[0-9]" "Character range 0-9" "[0-9]"]
+    ["Quantifiers" "*" "0 or more (greedy)" "*"]
+    ["Quantifiers" "+" "1 or more (greedy)" "+"]
+    ["Quantifiers" "?" "0 or 1 (greedy)" "?"]
+    ["Quantifiers" "{n}" "Exactly n times" "{1}"]
+    ["Quantifiers" "{n,}" "n or more times" "{1,}"]
+    ["Quantifiers" "{n,m}" "Between n and m times" "{1,3}"]
+    ["Quantifiers" "*?" "0 or more (lazy)" "*?"]
+    ["Quantifiers" "+?" "1 or more (lazy)" "+?"]
+    ["Quantifiers" "??" "0 or 1 (lazy)" "??"]
+    ["Quantifiers" "{n,m}?" "Between n and m (lazy)" "{1,3}?"]
+    ["Groups & Capturing" "(...)" "Capturing group" "()"]
+    ["Groups & Capturing" "(?:...)" "Non-capturing group" "(?:)"]
+    ["Groups & Capturing" "(?<name>...)" "Named capturing group" "(?<name>)"]
+    ["Groups & Capturing" "(?P<name>...)" "Named group (Python style)" "(?P<name>)"]
+    ["Groups & Capturing" "(?>...)" "Atomic group (no backtrack)" "(?>)"]
+    ["Groups & Capturing" "\\1" "Backreference to group 1" "\\1"]
+    ["Groups & Capturing" "\\k<name>" "Backreference to named group" "\\k<name>"]
+    ["Groups & Capturing" "(?P=name)" "Named backref (Python style)" "(?P=name)"]
+    ["Groups & Capturing" "a|b" "Match a or b (alternation)" "|"]
+    ["Lookaround" "(?=...)" "Positive lookahead" "(?=)"]
+    ["Lookaround" "(?!...)" "Negative lookahead" "(?!)"]
+    ["Lookaround" "(?<=...)" "Positive lookbehind" "(?<=)"]
+    ["Lookaround" "(?<!...)" "Negative lookbehind" "(?<!)"]
+    ["Conditionals" "(?(1)yes|no)" "If group 1 matched" "(?(1)|)"]
+    ["Conditionals" "(?(<n>)yes|no)" "If named group matched" "(?(<name>)|)"]
+    ["Special" "\\K" "Reset match start" "\\K"]
+    ["Special" "\\e" "Escape character (\\x1B)" "\\e"]
+    ["Escape Sequences" "\\n" "Newline" "\\n"]
+    ["Escape Sequences" "\\r" "Carriage return" "\\r"]
+    ["Escape Sequences" "\\t" "Tab" "\\t"]
+    ["Escape Sequences" "\\xHH" "Hex character code" "\\x00"]
+    ["Escape Sequences" "\\u{HHHH}" "Unicode code point" "\\u{0000}"]
+    ["Escape Sequences" "\\\\" "Literal backslash" "\\\\"]
+    ["Escape Sequences" "\\." "Literal dot" "\\."]
+    ["Escape Sequences" "\\*" "Literal asterisk" "\\*"]
+    ["Escape Sequences" "\\+" "Literal plus" "\\+"]
+    ["Escape Sequences" "\\?" "Literal question mark" "\\?"]
+    ["Escape Sequences" "\\^" "Literal caret" "\\^"]
+    ["Escape Sequences" "\\$" "Literal dollar" "\\$"]
+    ["Escape Sequences" "\\[" "Literal bracket" "\\["]
+    ["Escape Sequences" "\\(" "Literal parenthesis" "\\("]
+    ["Escape Sequences" "\\{" "Literal brace" "\\{"]
+    ["Escape Sequences" "\\|" "Literal pipe" "\\|"]
+    ["Flags/Modifiers" "(?i)" "Case insensitive" "(?i)"]
+    ["Flags/Modifiers" "(?m)" "Multiline (^ $ match lines)" "(?m)"]
+    ["Flags/Modifiers" "(?s)" "Dotall (. matches newlines)" "(?s)"]
+    ["Flags/Modifiers" "(?x)" "Extended (ignore whitespace)" "(?x)"]
+    ["Flags/Modifiers" "(?-i)" "Disable case insensitive" "(?-i)"]
+    ["Flags/Modifiers" "(?im)" "Multiple flags" "(?im)"]
+    ["Flags/Modifiers" "(?i:...)" "Flags for group only" "(?i:)"]
+    ["Common Patterns" "\\d+" "One or more digits" "\\d+"]
+    ["Common Patterns" "\\w+" "One or more word chars" "\\w+"]
+    ["Common Patterns" "\\S+" "One or more non-whitespace" "\\S+"]
+    ["Common Patterns" ".*" "Any characters (greedy)" ".*"]
+    ["Common Patterns" ".*?" "Any characters (lazy)" ".*?"]
+    ["Common Patterns" "^.*$" "Entire line" "^.*$"]
+    ["Common Patterns" "(\\w+) \\1" "Repeated word" "(\\w+) \\1"]
+    ["Common Patterns" "(?<!\\S)" "Start of word (lookbehind)" "(?<!\\S)"]
+    ["Common Patterns" "(?!\\S)" "End of word (lookahead)" "(?!\\S)"]
+]
+
+# Text to try a pattern on when none is piped in.
+const REGEX_SAMPLE = 'Ada Lovelace <ada@analytical.engine> born 1815-12-10
+Grace Hopper <grace@navy.mil> born 1906-12-09
+Alan Turing <alan@bletchley.park> born 1912-06-23
+Call 555-0100 or 555-0199 before 2026-12-31.'
+
+# `explore regex`'s colors for the whole match and then each capture group,
+# as SGR codes: dark text on the light backgrounds, white on the dark ones.
+const REGEX_COLORS = ['30;104' '30;102' '30;101' '30;103' '97;44' '30;42' '97;41' '30;43' '97;45']
+
+# `text` in the color of capture group `group`; 0 is the whole match.
+def regex-color [group: int, text: string] {
+    if $text == '' { return '' }
+    let code = $REGEX_COLORS | get ($group mod ($REGEX_COLORS | length))
+    $"\e[($code)m($text)\e[0m"
+}
+
+# One match lit up: group 0's color under all of it and each capture group
+# in its own. `groups` holds the groups' texts in order. Nushell has no
+# command that gives a group's offset, so each is found by its text after
+# the group before it; a group nested in that one is left in its color.
+def regex-light [text: string, groups: list] {
+    mut lit = ''
+    mut at = 0
+    for group in ($groups | enumerate) {
+        # A group the match didn't use is null.
+        if ($group.item | is-empty) { continue }
+        let rest = $text | str substring --grapheme-clusters $at..
+        let found = $rest | str index-of --grapheme-clusters $group.item
+        if $found < 0 { continue }
+        let start = $at + $found
+        $lit += (regex-color 0 ($text | str substring --grapheme-clusters $at..<$start))
+        $lit += (regex-color ($group.index + 1) $group.item)
+        $at = $start + ($group.item | str length --grapheme-clusters)
+    }
+    $lit + (regex-color 0 ($text | str substring --grapheme-clusters $at..))
+}
+
+# What `demo regex` shows for `pattern` over `sample`: the sample with each
+# match lit up, a row per match and capture group, and a status line. The
+# matches are cut out with `str replace --regex`, which leaves the pattern
+# as it is, backreferences and all.
+def regex-view [pattern: string, sample: string] {
+    if $pattern == '' {
+        return {lit: $sample, groups: [], status: 'Type a pattern'}
+    }
+    let parsed = try {
+        {rows: ($sample | parse --regex $pattern)}
+    } catch {|err|
+        let why = $err.details.labels.0?.text? | default $err.msg
+        {error: ($why | str replace --regex '^.*\((.*)\)$' '$1')}
+    }
+    if 'error' in $parsed {
+        return {lit: $sample, groups: [], status: $"(ansi red)invalid(ansi reset)  ($parsed.error)"}
+    }
+    # Each match between two characters sample text doesn't hold.
+    let pieces = $sample | str replace --all --regex $pattern "\u{1}${0}\u{2}" | split row "\u{1}"
+    let found = $pieces | skip 1 | each { split row "\u{2}" } | enumerate | each {|m|
+        let groups = $parsed.rows | get --optional $m.index | default {}
+        {n: ($m.index + 1), text: $m.item.0, after: ($m.item | skip 1 | str join "\u{2}"), groups: $groups}
+    }
+    let lit = $found | each {|m| (regex-light $m.text ($m.groups | values)) + $m.after }
+    let rows = $found | each {|m|
+        let groups = $m.groups
+        | transpose group text
+        | where text != null
+        | each {|g| {'match': $m.n, group: $g.group, text: $g.text} }
+        $groups | prepend {'match': $m.n, group: 'whole match', text: $m.text}
+    }
+    let count = match ($found | length) {
+        0 => $"(ansi yellow)no matches(ansi reset)"
+        1 => '1 match'
+        $n => $"($n) matches"
+    }
+    {
+        lit: ($lit | prepend $pieces.0 | str join)
+        groups: ($rows | flatten)
+        status: $"(ansi green)valid(ansi reset)  ($count)"
+    }
+}
+
+# Build a regular expression against sample text, as `explore regex` does:
+# matches light up as you type, each capture group in a color of its own,
+# and the quick reference adds a pattern you double-click. F1 switches to
+# the reference and back, F2 shows the keys, and Enter in the pattern or
+# Ctrl-Q returns the pattern.
+#
+#   open --raw Cargo.toml | demo regex
+export def "demo regex" [
+    pattern: string = ''  # A pattern to start with.
+    --term                # Draw in the terminal.
+    --events: list        # Replay these gui debug events instead of showing it.
+] {
+    let sample = $in | default $REGEX_SAMPLE
+    let view = regex-view $pattern $sample
+    let update = {|s| {action: update, values: (regex-view $s.values.pattern $s.values.sample)} }
+    let insert = {|s|
+        let pattern = $s.values.pattern + $s.values.reference.row.insert
+        {action: update, values: ({pattern: $pattern} | merge (regex-view $pattern $s.values.sample))}
+    }
+    let keys = 'Tab moves between the boxes. F1 shows the quick reference or the matches. Double-click a reference row to add it to the pattern. Enter in the pattern or Ctrl-Q returns it.'
+    let done = gui textbox --id pattern --value $pattern --focus --on-change $update --placeholder 'A regular expression, such as (?<user>\w+)@(?<host>[\w.]+)'
+    | gui label $view.status --id status
+    | gui tab Matches --id matches [
+        (gui split --vertical --sizes ['35%' '1fr'] [
+            (gui textbox --id sample --value $sample --rows 6 --on-change $update)
+            (gui split --sizes ['62%' '1fr'] [
+                (gui preview --id lit --data $view.lit --line-numbers)
+                (gui table --id groups --data $view.groups --columns ['match' group text])
+            ])
+        ])
+    ]
+    | gui tab 'Quick reference' --id quick-ref [
+        (gui search --id find --for [reference] --placeholder 'Filter the reference')
+        (gui table --id reference --data $REGEX_REFERENCE --columns [category syntax description] --on-submit $insert)
+    ]
+    | gui bind f1 {|s| {action: update, values: {(if $s.page == 0 { 'quick-ref' } else { 'matches' }): true}} }
+    | gui bind f2 {|| {action: notify, message: $keys, level: info} }
+    | gui bind ctrl-q {|s| {action: submit, selected: $s.values.pattern} }
+    | gui label 'F1 quick reference  ·  F2 keys  ·  Enter or Ctrl-Q returns the pattern' --status
+    | show 'Regex Explorer' $term $events --size [1000 700]
     if $done.action == submit { $done.selected }
 }
 
@@ -287,17 +539,18 @@ export def "demo disk" [
         if $row.type != dir {
             return {action: notify, message: $"($row.name) is a file of ($row.size)", level: info}
         }
-        {action: update, data: (disk-rows $row.path), values: {here: $row.path}}
+        {action: update, data: (disk-rows $row.path), values: {here: (tilde $row.path)}}
     }
+    # The label holds the folder shown, with the home directory as `~`.
     let go_up = {|s|
-        let parent = $s.values.here | path dirname
-        {action: update, data: (disk-rows $parent), values: {here: $parent}}
+        let parent = $s.values.here | path expand | path dirname
+        {action: update, data: (disk-rows $parent), values: {here: (tilde $parent)}}
     }
     let dir = $dir | path expand
     let done = disk-rows $dir
     | gui row [
         (gui button Up --id up $go_up)
-        (gui label $dir --id here --bold)
+        (gui label (tilde $dir) --id here --bold)
     ]
     | gui split --vertical --sizes ['40%' '1fr'] [
         (gui chart --kind bar --x name --y size --title 'Largest items' {|rows| $rows | first 12 })
@@ -305,7 +558,7 @@ export def "demo disk" [
     ]
     | gui label 'Double-click a folder to open it' --status
     | show 'Disk usage' $term $events --size [900 640]
-    $done.values.here
+    $done.values.here | path expand
 }
 
 def clock [seconds: int] {
@@ -362,8 +615,8 @@ def git-diff [repo: path, row: record] {
     if $row.status == '??' {
         return (open --raw ($repo | path join $row.file) | decode utf-8)
     }
-    let staged = ^git -C $repo diff --cached -- $row.file
-    let unstaged = ^git -C $repo diff -- $row.file
+    let staged = ^git -C $repo diff --color=always --cached -- $row.file
+    let unstaged = ^git -C $repo diff --color=always -- $row.file
     [$staged $unstaged] | where $it != '' | str join (char nl)
 }
 
@@ -397,7 +650,7 @@ export def "demo git" [
         (gui button Refresh --id refresh {|| {action: update, values: {files: (git-rows $repo)}} })
         (gui button Done --id done {|| {action: submit} })
     ]
-    | gui label $repo --status
+    | gui label (tilde $repo) --status
     | show 'Git status' $term $events --size [1000 620]
     if $done.action == submit { $done.selected }
 }
@@ -442,7 +695,7 @@ export def "demo todo" [
         (gui button 'Tick off' --id toggle $toggle)
         (gui button 'Clear done' --id clear --variant danger $clear)
     ]
-    | gui label $file --status
+    | gui label (tilde $file) --status
     | show 'To do' $term $events --size [640 480]
     todo-load $file
 }
@@ -482,8 +735,10 @@ def rename-plan [dir: path, find: string, replace: string, regex: bool] {
 # every new name before anything changes. Returns the folder's file names.
 export def "demo rename" [
     dir: path = .
-    --term          # Draw in the terminal.
-    --events: list  # Replay these gui debug events instead of showing it.
+    --find: string = ''     # Text to start the Find box with.
+    --replace: string = ''  # Text to start the Replace box with.
+    --term                  # Draw in the terminal.
+    --events: list          # Replay these gui debug events instead of showing it.
 ] {
     let dir = $dir | path expand
     let plan_of = {|s| rename-plan $dir $s.values.find $s.values.replace $s.values.regex }
@@ -496,16 +751,16 @@ export def "demo rename" [
         {action: notify, message: $"Renamed ($todo | length) files", level: success, values: {plan: (do $plan_of $s)}}
     }
     gui form [
-        (gui textbox --id find --label Find --focus --on-change $preview)
-        (gui textbox --id replace --label 'Replace with' --on-change $preview)
+        (gui textbox --id find --label Find --value $find --focus --on-change $preview)
+        (gui textbox --id replace --label 'Replace with' --value $replace --on-change $preview)
         (gui switch 'Regular expression' --id regex --label Mode --on-change $preview)
     ]
-    | gui table --id plan --data (rename-plan $dir '' '' false) --columns [old new change]
+    | gui table --id plan --data (rename-plan $dir $find $replace false) --columns [old new change]
     | gui row [
         (gui button Rename --id rename --variant primary $apply)
         (gui button Close --id close {|| {action: quit} })
     ]
-    | gui label $dir --status
+    | gui label (tilde $dir) --status
     | show 'Rename files' $term $events --size [820 560]
     ls $dir | where type == file | get name | path basename
 }
@@ -522,7 +777,7 @@ def dash-state [] {
         swap: (if $swap_total > 0b { $mem.'swap used' / $swap_total } else { 0.0 })
         load: $"load average ($cpu | first | get load_average)"
         cores: ($cpu | select name cpu_usage)
-        procs: (ps | sort-by cpu --reverse | first 50 | select pid name cpu mem)
+        procs: (procs-by cpu)
         disks: (sys disks | each {|d|
             let used = if $d.total > 0b { (1 - $d.free / $d.total) * 100 | math round --precision 1 } else { 0 }
             {mount: $d.mount, type: $d.type, total: $d.total, free: $d.free, 'used %': $used}

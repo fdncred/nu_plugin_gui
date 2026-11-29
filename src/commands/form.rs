@@ -2,14 +2,14 @@ use nu_plugin::{EngineInterface, EvaluatedCall, PluginCommand};
 use nu_protocol::{Example, LabeledError, PipelineData, Signature};
 
 use super::{Build, builder, children_shape};
-use crate::GpuiPlugin;
+use crate::GuiPlugin;
 use crate::model::Kind;
 
 /// `gui form`: inputs as labelled rows.
 pub struct GuiForm;
 
 impl PluginCommand for GuiForm {
-    type Plugin = GpuiPlugin;
+    type Plugin = GuiPlugin;
 
     fn name(&self) -> &str {
         "gui form"
@@ -33,7 +33,7 @@ impl PluginCommand for GuiForm {
 
     fn run(
         &self,
-        _plugin: &GpuiPlugin,
+        _plugin: &GuiPlugin,
         _engine: &EngineInterface,
         call: &EvaluatedCall,
         input: PipelineData,

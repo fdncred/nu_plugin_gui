@@ -2,14 +2,14 @@ use nu_plugin::{EngineInterface, EvaluatedCall, PluginCommand};
 use nu_protocol::{Category, Example, LabeledError, PipelineData, Signature, SyntaxShape, Value};
 
 use super::builder_io_types;
-use crate::GpuiPlugin;
+use crate::GuiPlugin;
 use crate::model::{Bind, GuiApp};
 
 /// `gui bind`: a window-wide key chord that runs a hook.
 pub struct GuiBind;
 
 impl PluginCommand for GuiBind {
-    type Plugin = GpuiPlugin;
+    type Plugin = GuiPlugin;
 
     fn name(&self) -> &str {
         "gui bind"
@@ -58,7 +58,7 @@ same chord wins. Keys a focused text field consumes (plain letters) don't reach 
 
     fn run(
         &self,
-        _plugin: &GpuiPlugin,
+        _plugin: &GuiPlugin,
         _engine: &EngineInterface,
         call: &EvaluatedCall,
         input: PipelineData,

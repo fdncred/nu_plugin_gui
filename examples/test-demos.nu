@@ -2,14 +2,14 @@
 # replays `gui debug` events, and the test checks what it returns or what
 # it did to the files. A hook that fails makes its demo fail.
 #
-#   nu --plugins '[target/release/nu_plugin_gpui]' examples/test-demos.nu
+#   nu --plugins '[target/release/nu_plugin_gui]' examples/test-demos.nu
 
 use std/assert
 use demos.nu *
 
 # A fresh temporary folder.
 def scratch [] {
-    mktemp --directory --tmpdir 'gpui-demo-XXXXXX' | path expand
+    mktemp --directory --tmpdir 'gui-demo-XXXXXX' | path expand
 }
 
 def "test confirm" [] {
@@ -40,6 +40,34 @@ def "test env" [] {
     let index = $env | columns | sort | enumerate | where item == HOME | get 0.index
     let picked = demo env --events [{change: find, value: HOME} {select: vars, index: $index} {submit: vars}]
     assert equal $picked {name: HOME, value: $env.HOME}
+
+    # A closure shows its source, as `to json --serialize` writes it. Its
+    # name sorts first, so it heads any list it is in.
+    $env.AAA_GUI_TEST_HOOK = {|x| $x + 1 }
+    let index = $env | columns | sort | enumerate | where item == AAA_GUI_TEST_HOOK | get 0.index
+    let picked = demo env --events [{change: find, value: AAA_GUI} {select: vars, index: $index} {submit: vars}]
+    assert equal $picked.value '{|x| $x + 1 }'
+
+    # The search looks at the shown columns, not the hidden `code: true`
+    # that would let the closure through.
+    $env.GUI_TEST_TRUTH = 'truthy'
+    let picked = demo env --events [{change: find, value: tru} {submit: vars}]
+    assert ($"($picked.name) ($picked.value)" | str contains --ignore-case tru)
+}
+
+def "test regex" [] {
+    let pattern = '(?<user>\w+)@(?<host>[\w.]+)'
+    assert equal ('mail ada@x.org' | demo regex $pattern --events [{submit: pattern}]) $pattern
+    # A bad pattern is shown as invalid, not a failed hook. Double-clicking the
+    # third reference row, `\b`, adds it to the pattern.
+    let typed = [
+        {change: pattern, value: '(a'}
+        {change: pattern, value: '\d+'}
+        {select: reference, index: 2}
+        {submit: reference}
+        {key: ctrl-q}
+    ]
+    assert equal ('x1 y22' | demo regex --events $typed) '\d+\b'
 }
 
 def "test disk" [] {
@@ -142,7 +170,7 @@ def "test dashboard" [] {
 }
 
 def main [] {
-    let tests = [confirm pick convert env disk timer git todo rename dashboard]
+    let tests = [confirm pick convert env regex disk timer git todo rename dashboard]
     mut failed = []
     for name in $tests {
         let started = date now
@@ -152,6 +180,7 @@ def main [] {
                 pick => { test pick }
                 convert => { test convert }
                 env => { test env }
+                regex => { test regex }
                 disk => { test disk }
                 timer => { test timer }
                 git => { test git }

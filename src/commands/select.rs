@@ -4,14 +4,14 @@ use nu_protocol::{Example, LabeledError, PipelineData, Signature, SyntaxShape, V
 use super::{
     Build, builder, choice_flags, choice_options, closure_flag, data_flags, hook_flag, input_flags,
 };
-use crate::GpuiPlugin;
+use crate::GuiPlugin;
 use crate::model::Kind;
 
 /// `gui select`: a dropdown.
 pub struct GuiSelect;
 
 impl PluginCommand for GuiSelect {
-    type Plugin = GpuiPlugin;
+    type Plugin = GuiPlugin;
 
     fn name(&self) -> &str {
         "gui select"
@@ -53,7 +53,7 @@ one of many."
 
     fn run(
         &self,
-        _plugin: &GpuiPlugin,
+        _plugin: &GuiPlugin,
         _engine: &EngineInterface,
         call: &EvaluatedCall,
         input: PipelineData,

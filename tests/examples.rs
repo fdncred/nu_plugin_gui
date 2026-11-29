@@ -4,14 +4,14 @@
 
 #![allow(clippy::result_large_err)]
 
-use nu_plugin_gpui::GpuiPlugin;
-use nu_plugin_gpui::commands::*;
+use nu_plugin_gui::GuiPlugin;
+use nu_plugin_gui::commands::*;
 use nu_plugin_test_support::PluginTest;
 use nu_protocol::ShellError;
 
 #[test]
 fn command_examples() -> Result<(), ShellError> {
-    let mut t = PluginTest::new("gpui", GpuiPlugin.into())?;
+    let mut t = PluginTest::new("gui", GuiPlugin.into())?;
     t.test_command_examples(&Gui)?;
     t.test_command_examples(&GuiRun)?;
     t.test_command_examples(&GuiDebug)?;

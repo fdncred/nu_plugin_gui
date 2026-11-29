@@ -2,7 +2,7 @@ use nu_plugin::{EngineInterface, EvaluatedCall, PluginCommand};
 use nu_protocol::{Example, LabeledError, PipelineData, Signature, SyntaxShape, Value};
 
 use super::{Build, builder, closure_arg, closure_flag, data_flags, hook_flag, source_arg};
-use crate::GpuiPlugin;
+use crate::GuiPlugin;
 use crate::model::Kind;
 use crate::model::widget::TableOptions;
 
@@ -10,7 +10,7 @@ use crate::model::widget::TableOptions;
 pub struct GuiTable;
 
 impl PluginCommand for GuiTable {
-    type Plugin = GpuiPlugin;
+    type Plugin = GuiPlugin;
 
     fn name(&self) -> &str {
         "gui table"
@@ -75,7 +75,7 @@ given. A lone record is shown as column/value rows."
 
     fn run(
         &self,
-        _plugin: &GpuiPlugin,
+        _plugin: &GuiPlugin,
         _engine: &EngineInterface,
         call: &EvaluatedCall,
         input: PipelineData,

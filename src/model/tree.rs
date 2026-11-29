@@ -17,10 +17,23 @@ pub struct TreeNode {
     pub label: String,
     /// The data under this node, or `{name, type, size}` for a file.
     pub value: Value,
+    /// Where the label shows a value (`key: value`): the byte it starts at.
+    /// The value is [`TreeNode::shown`].
+    pub value_at: Option<usize>,
     pub children: Vec<TreeNode>,
 }
 
 impl TreeNode {
+    /// The value the label shows from [`TreeNode::value_at`]: the node's own,
+    /// or a record's first column for a row of a list of records.
+    pub fn shown(&self) -> Option<&Value> {
+        self.value_at?;
+        match &self.value {
+            Value::Record { val, .. } => val.values().next(),
+            other => Some(other),
+        }
+    }
+
     /// This node or a descendant with `path`.
     pub fn find(&self, path: &str) -> Option<&TreeNode> {
         if self.path == path {
@@ -44,12 +57,15 @@ pub fn from_value(value: &Value, config: &Config) -> Vec<TreeNode> {
         let node = |key: String, v: &Value| {
             let path = join(&key);
             let nested = matches!(v, Value::Record { .. } | Value::List { .. });
+            let (label, value_at) = if nested {
+                (key, None)
+            } else {
+                let at = key.len() + 2;
+                (format!("{key}: {}", text::cell_text(v, config)), Some(at))
+            };
             TreeNode {
-                label: if nested {
-                    key
-                } else {
-                    format!("{key}: {}", text::cell_text(v, config))
-                },
+                label,
+                value_at,
                 children: children(v, &path, config),
                 path,
                 value: v.clone(),
@@ -66,7 +82,9 @@ pub fn from_value(value: &Value, config: &Config) -> Vec<TreeNode> {
                     if let Value::Record { val, .. } = v
                         && let Some((_, first)) = val.iter().next()
                     {
-                        n.label = format!("{i}: {}", text::cell_text(first, config));
+                        let index = i.to_string();
+                        n.value_at = Some(index.len() + 2);
+                        n.label = format!("{index}: {}", text::cell_text(first, config));
                     }
                     n
                 })
@@ -81,6 +99,7 @@ pub fn from_value(value: &Value, config: &Config) -> Vec<TreeNode> {
             path: "0".into(),
             label: text::cell_text(other, config),
             value: other.clone(),
+            value_at: Some(0),
             children: Vec::new(),
         }],
     }
@@ -128,6 +147,7 @@ fn walk_dir(dir: &Path, budget: &mut usize) -> Vec<TreeNode> {
             path: path.to_string_lossy().into_owned(),
             label: name,
             value: Value::record(rec, span),
+            value_at: None,
             children: if is_dir {
                 walk_dir(&path, budget)
             } else {
@@ -154,5 +174,23 @@ mod tests {
         assert_eq!(nodes[0].children[0].path, "a.b");
         assert_eq!(nodes[0].children[0].label, "b: 1");
         assert!(nodes[1].find("c.0").is_some());
+    }
+
+    #[test]
+    fn labels_say_where_their_value_starts() {
+        let mut row = Record::new();
+        row.push("name", Value::test_string("x"));
+        let mut outer = Record::new();
+        outer.push("flag", Value::test_bool(true));
+        outer.push("rows", Value::test_list(vec![Value::test_record(row)]));
+        let nodes = from_value(&Value::test_record(outer), &Config::default());
+
+        let flag = &nodes[0];
+        assert_eq!(&flag.label[flag.value_at.expect("leaf")..], "true");
+        assert_eq!(flag.shown(), Some(&Value::test_bool(true)));
+        assert_eq!(nodes[1].value_at, None, "a list's own label is its key");
+        let first_row = &nodes[1].children[0];
+        assert_eq!(&first_row.label[first_row.value_at.expect("row")..], "x");
+        assert_eq!(first_row.shown(), Some(&Value::test_string("x")));
     }
 }
