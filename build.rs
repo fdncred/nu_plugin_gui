@@ -4,6 +4,7 @@ fn main() {
         ("xcb", "libxcb"),
         ("xkbcommon", "libxkbcommon"),
         ("xkbcommon-x11", "libxkbcommon-x11"),
+        ("fontconfig", "fontconfig"),
     ];
 
     let mut missing = Vec::new();
@@ -17,11 +18,12 @@ fn main() {
     if !missing.is_empty() {
         panic!(
             "missing Linux GUI system libraries: {}\n\
-             Install your distro's development packages for: libxcb, libxkbcommon, libxkbcommon-x11.\n\
+             Install your distro's development packages for: libxcb, libxkbcommon, libxkbcommon-x11, \
+             fontconfig.\n\
              Example package names:\n\
-             - Debian/Ubuntu: libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev\n\
-             - Fedora: libxcb-devel libxkbcommon-devel libxkbcommon-x11-devel\n\
-             - Arch: libxcb libxkbcommon xorg-xkbcommon\n\
+             - Debian/Ubuntu: libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig-dev\n\
+             - Fedora: libxcb-devel libxkbcommon-devel libxkbcommon-x11-devel fontconfig-devel\n\
+             - Arch: libxcb libxkbcommon xorg-xkbcommon fontconfig\n\
              Then rerun cargo build.",
             missing.join(", ")
         );

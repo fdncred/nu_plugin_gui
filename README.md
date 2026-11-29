@@ -12,13 +12,27 @@ Double-click a row and the window closes and hands that row to the rest of the p
 
 ## Install
 
+`gui` is built against `nu-plugin` 0.117.0, so it loads in Nushell 0.117.x.
+
+Each [release](https://github.com/fdncred/nu_plugin_gui/releases) has binaries for macOS, Linux and Windows, on x86_64 and ARM64. [cargo-binstall](https://github.com/cargo-bins/cargo-binstall) downloads the one for your system into `~/.cargo/bin`:
+
+```nu
+cargo binstall nu_plugin_gui
+plugin add ~/.cargo/bin/nu_plugin_gui    # nu_plugin_gui.exe on Windows
+plugin use gui
+```
+
+On any other system, binstall builds from source, as `cargo install nu_plugin_gui` does. So far the plugin has only run on macOS; nobody has run the Linux or Windows binaries yet. On Linux they need `libxcb`, `libxkbcommon`, `libxkbcommon-x11` and `fontconfig`, which desktop systems have.
+
+To build a checkout instead:
+
 ```nu
 cargo install --path .
 plugin add ~/.cargo/bin/nu_plugin_gui
 plugin use gui
 ```
 
-The plugin builds against the 0.117.0 Nushell crates. So far it has only run on macOS. It passes clippy on Windows and hasn't been built on Linux yet. Linux needs `libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev` on Debian and Ubuntu, and `build.rs` names any that are missing.
+Building on Linux needs `libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig-dev` on Debian and Ubuntu, and `build.rs` names any that are missing.
 
 ## Building a GUI
 
