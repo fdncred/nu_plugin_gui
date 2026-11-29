@@ -24,6 +24,9 @@ nu-protocol = "0.117.0"
 gpui = { package = "gpui-kit", version = "0.11.0", features = ["syntect", "test-support"] }
 
 anyhow = "1.0.105"
+# Nushell's config directory, where the settings picked in a window are
+# saved, found as Nushell finds it. The version Nushell's crates use.
+dirs = "7.0.0"
 base64 = "0.23.1"
 futures = "0.3.34"
 icy_sixel = "0.7.0"
@@ -42,9 +45,14 @@ png = "0.18.1"
 # say it has no native handle.
 raw-window-handle = "0.6.2"
 serde = { version = "1.0.229", features = ["derive"] }
+# The saved settings file. Already in the tree.
+serde_json = "1.0.154"
 # The errors a `gui run` call thread answers a window with. Already in the
 # tree through nu-protocol.
 thiserror = "2.0.21"
+# How many columns a preview line takes, which picks the line that sets how
+# far numbered lines scroll sideways. Already in the tree through nu-protocol.
+unicode-width = "0.2.3"
 # File previews: grammars and themes for syntax highlighting, in pure Rust,
 # as fffinder has them. two-face adds bat's grammars (TOML, INI, CSV, ...);
 # it is the version gpui-component's `syntect` feature uses, so one copy of

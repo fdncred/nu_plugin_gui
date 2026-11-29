@@ -9,14 +9,16 @@ use nu_protocol::{
 use super::closure_arg;
 use crate::GuiPlugin;
 use crate::model::ls_colors::FileColors;
+use crate::model::saved::SavedSettings;
+use crate::model::theme::ThemeChoice;
 use crate::model::type_colors::TypeColors;
 use crate::model::widget::TableOptions;
 use crate::model::{GuiApp, Kind, Session, Widget, gui_type};
-use crate::runtime::{self, ThemeChoice, WindowSettings};
+use crate::runtime::{self, WindowSettings};
 use crate::term::Terminal;
 
 /// Default base font size in pixels.
-pub const DEFAULT_FONT_SIZE: f32 = 15.0;
+pub const DEFAULT_FONT_SIZE: f32 = 16.0;
 
 /// `gui run`: open the window and wait for it to close.
 pub struct GuiRun;
@@ -35,8 +37,14 @@ impl PluginCommand for GuiRun {
     fn extra_description(&self) -> &str {
         "The result is {action, focused, selected, values, ...}: action is submit when a hook (or \
 Enter on a row or textbox) submitted, quit when a hook quit or the window was closed. Ctrl-C in the \
-shell closes the window. Plain data piped in is shown in a table. The theme and font size default to \
-$env.config.plugins.gui.theme (light, dark or system) and .font_size.
+shell closes the window. Plain data piped in is shown in a table.
+
+The settings button at the right of the status bar, or Cmd-, (Ctrl-, on Linux and Windows), opens the \
+window's settings: the theme, the font size, the text and code fonts, whether --refresh runs, and the \
+button itself. What you pick there, all but the refresh switch, is saved in nu_plugin_gui.json in \
+Nushell's config directory, and later windows start with it. $env.config.plugins.gui sets what you \
+haven't picked: .theme (light, dark or system), .font_size, .font, .mono_font and .settings_button. \
+The flags override both for one window.
 
 With --term the GUI is drawn in the terminal instead, with the kitty graphics protocol or sixel, and \
 the terminal's mouse and keys work it; Ctrl-C closes it. A terminal that shows neither, or no GPU to \
@@ -73,7 +81,12 @@ draw with, gets a window instead."
             .named(
                 "font-size",
                 SyntaxShape::Number,
-                "Base font size in pixels (default 15).",
+                "Base font size in pixels (default 16).",
+                None,
+            )
+            .switch(
+                "no-settings-button",
+                "Hide the settings button; Cmd-, (Ctrl-, on Linux and Windows) still opens the settings.",
                 None,
             )
             .switch(
@@ -140,7 +153,21 @@ draw with, gets a window instead."
                 .with_label("add a closure: gui run --refresh 1sec {|state| ... }", span));
         }
         let session = new_session(engine, call, input, refresh_hook)?;
-        let config = PluginSettings::read(engine)?;
+        // What the settings dialog saved wins over the config; flags win
+        // over both.
+        let xdg_config_home = engine
+            .get_env_var("XDG_CONFIG_HOME")?
+            .and_then(|v| v.into_string().ok());
+        let saved_path = SavedSettings::file(xdg_config_home.as_deref());
+        let saved = match &saved_path {
+            Some(path) => SavedSettings::load(path).map_err(|err| {
+                LabeledError::new("Can't read the saved gui settings")
+                    .with_label(err.to_string(), span)
+                    .with_help(format!("delete {} to start over", path.display()))
+            })?,
+            None => SavedSettings::default(),
+        };
+        let config = PluginSettings::read(engine)?.with_saved(&saved);
         let size = match call.get_flag::<Vec<i64>>("size")? {
             Some(v) => match v.as_slice() {
                 [w, h] if *w > 0 && *h > 0 => Some((*w as f32, *h as f32)),
@@ -152,7 +179,7 @@ draw with, gets a window instead."
             None => None,
         };
         let mut theme = match call.get_flag::<String>("theme")? {
-            Some(name) => parse_theme(&name).ok_or_else(|| {
+            Some(name) => ThemeChoice::parse(&name).ok_or_else(|| {
                 LabeledError::new("Invalid --theme").with_label("use light, dark or system", span)
             })?,
             None => config.theme,
@@ -190,7 +217,11 @@ draw with, gets a window instead."
             size,
             theme,
             font_size,
+            font: config.font,
+            mono_font: config.mono_font,
+            saved: saved_path,
             refresh,
+            settings_button: config.settings_button && !call.has_flag("no-settings-button")?,
             snapshot,
         };
         let result = runtime::run_window(engine, session, settings, terminal, span)?;
@@ -251,19 +282,15 @@ pub fn new_session(
     Ok(session)
 }
 
-fn parse_theme(name: &str) -> Option<ThemeChoice> {
-    match name.to_ascii_lowercase().as_str() {
-        "light" => Some(ThemeChoice::Light),
-        "dark" => Some(ThemeChoice::Dark),
-        "system" | "auto" => Some(ThemeChoice::System),
-        _ => None,
-    }
-}
-
-/// `$env.config.plugins.gui`: `{theme: light|dark|system, font_size: 15}`.
+/// `$env.config.plugins.gui`: `{theme: light|dark|system, font_size: 16,
+/// font: name, mono_font: name, settings_button: true}`.
+#[derive(Debug, Clone, PartialEq)]
 struct PluginSettings {
     theme: ThemeChoice,
     font_size: f32,
+    font: Option<String>,
+    mono_font: Option<String>,
+    settings_button: bool,
 }
 
 impl PluginSettings {
@@ -271,15 +298,22 @@ impl PluginSettings {
         let mut out = Self {
             theme: ThemeChoice::System,
             font_size: DEFAULT_FONT_SIZE,
+            font: None,
+            mono_font: None,
+            settings_button: true,
         };
         let Some(Value::Record { val, .. }) = engine.get_plugin_config()? else {
             return Ok(out);
         };
         if let Some(v) = val.get("theme") {
-            out.theme = v.as_str().ok().and_then(parse_theme).ok_or_else(|| {
-                LabeledError::new("Invalid $env.config.plugins.gui.theme")
-                    .with_label("use light, dark or system", v.span())
-            })?;
+            out.theme = v
+                .as_str()
+                .ok()
+                .and_then(ThemeChoice::parse)
+                .ok_or_else(|| {
+                    LabeledError::new("Invalid $env.config.plugins.gui.theme")
+                        .with_label("use light, dark or system", v.span())
+                })?;
         }
         if let Some(v) = val.get("font_size") {
             let n = v.as_float().unwrap_or(0.0);
@@ -291,7 +325,41 @@ impl PluginSettings {
             }
             out.font_size = n as f32;
         }
+        for (key, font) in [("font", &mut out.font), ("mono_font", &mut out.mono_font)] {
+            if let Some(v) = val.get(key) {
+                *font = Some(v.as_str().map(str::to_owned).map_err(|_| {
+                    LabeledError::new(format!("Invalid $env.config.plugins.gui.{key}"))
+                        .with_label("use a font name", v.span())
+                })?);
+            }
+        }
+        if let Some(v) = val.get("settings_button") {
+            out.settings_button = v.as_bool().map_err(|_| {
+                LabeledError::new("Invalid $env.config.plugins.gui.settings_button")
+                    .with_label("use true or false", v.span())
+            })?;
+        }
         Ok(out)
+    }
+
+    /// These settings with what the settings dialog saved in their place.
+    fn with_saved(mut self, saved: &SavedSettings) -> Self {
+        if let Some(theme) = saved.theme() {
+            self.theme = theme;
+        }
+        if let Some(size) = saved.font_size() {
+            self.font_size = size;
+        }
+        if let Some(font) = saved.font() {
+            self.font = Some(font.to_owned());
+        }
+        if let Some(font) = saved.mono_font() {
+            self.mono_font = Some(font.to_owned());
+        }
+        if let Some(shown) = saved.settings_button() {
+            self.settings_button = shown;
+        }
+        self
     }
 }
 
@@ -314,4 +382,36 @@ fn snapshot_path(
     };
     let cwd = engine.get_current_dir().map(PathBuf::from)?;
     Ok(Some(crate::model::text::resolve_path(&cwd, &path)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PluginSettings;
+    use crate::model::saved::SavedSettings;
+    use crate::model::theme::ThemeChoice;
+
+    #[test]
+    fn saved_picks_win_over_the_config() {
+        let config = PluginSettings {
+            theme: ThemeChoice::Light,
+            font_size: 14.0,
+            font: Some("Config Sans".into()),
+            mono_font: Some("Config Mono".into()),
+            settings_button: true,
+        };
+        let saved: SavedSettings = serde_json::from_str(
+            r#"{"font_size": 20, "font": "Picked", "settings_button": false}"#,
+        )
+        .expect("saved settings");
+        let look = config.with_saved(&saved);
+        assert_eq!(look.font_size, 20.0);
+        assert_eq!(look.font.as_deref(), Some("Picked"));
+        assert_eq!(
+            look.mono_font.as_deref(),
+            Some("Config Mono"),
+            "never picked"
+        );
+        assert_eq!(look.theme, ThemeChoice::Light, "never picked");
+        assert!(!look.settings_button);
+    }
 }

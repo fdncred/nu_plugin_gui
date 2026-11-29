@@ -29,6 +29,7 @@ use nu_protocol::engine::Closure;
 use nu_protocol::{LabeledError, PipelineData, ShellError, Span, Spanned, Value};
 
 use crate::model::Session;
+use crate::model::theme::ThemeChoice;
 use crate::term::{Output, TermEvent, TermMessage, Terminal, View};
 
 /// What the window should look like.
@@ -39,17 +40,19 @@ pub struct WindowSettings {
     pub size: Option<(f32, f32)>,
     pub theme: ThemeChoice,
     pub font_size: f32,
+    /// The text font; `None` for the default.
+    pub font: Option<String>,
+    /// The monospace font of previews and logs; `None` for the default.
+    pub mono_font: Option<String>,
+    /// Where the settings dialog saves what is picked in it; `None` when
+    /// there is nowhere to.
+    pub saved: Option<PathBuf>,
     pub refresh: Option<Duration>,
+    /// Show the settings button. The settings open with Cmd-, or Ctrl-,
+    /// either way.
+    pub settings_button: bool,
     /// Render the window to this PNG and close it.
     pub snapshot: Option<PathBuf>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ThemeChoice {
-    Light,
-    Dark,
-    /// Follow the OS appearance.
-    System,
 }
 
 /// A window to open.

@@ -83,6 +83,13 @@ pub fn column_width(header: &str, cells: &[&str], font_size: f32) -> f32 {
     (chars as f32 * font_size * 0.6 + 24.0).clamp(56.0, 420.0)
 }
 
+/// The height of a table row for text `font_size` pixels high: 32 at the
+/// default 16, as gpui-component draws it, and in proportion otherwise, so
+/// a bigger font doesn't cut the text off.
+pub fn table_row_height(font_size: f32) -> f32 {
+    (font_size * 2.0).round().max(26.0)
+}
+
 /// How much a dim (SGR 2) run fades, as fffinder draws it.
 const DIM_FADE: f32 = 0.35;
 
@@ -585,6 +592,17 @@ mod tests {
         let dark = Backdrop::cached(&mut cache, Surface::TableRow, &theme);
         assert_ne!(dark, light);
         assert_eq!(cache, Some(dark));
+    }
+
+    #[test]
+    fn table_rows_grow_with_the_font() {
+        assert_eq!(table_row_height(16.0), 32.0, "gpui-component's own height");
+        assert_eq!(table_row_height(24.0), 48.0);
+        assert_eq!(
+            table_row_height(8.0),
+            26.0,
+            "never shorter than its smallest"
+        );
     }
 
     #[test]

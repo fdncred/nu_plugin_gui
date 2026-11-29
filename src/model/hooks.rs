@@ -18,6 +18,8 @@
 
 use nu_protocol::{Record, Span, Value};
 
+use super::theme::ThemeChoice;
+
 /// How loud a notification is.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Level {
@@ -58,6 +60,8 @@ pub struct Notice {
 /// Changes a hook asked for without closing the window.
 #[derive(Debug, Clone, Default)]
 pub struct Update {
+    /// The theme to draw the window in.
+    pub theme: Option<ThemeChoice>,
     /// Widget id and the value to give it.
     pub values: Vec<(String, Value)>,
     /// New shared data.
@@ -96,7 +100,10 @@ pub fn interpret(value: Value) -> Outcome {
     match action.as_deref() {
         Some("submit") => Outcome::Submit(val.get("selected").cloned()),
         Some("quit") | Some("close") => Outcome::Quit,
-        Some("update") | Some("notify") => Outcome::Update(update_fields(val)),
+        Some("update") | Some("notify") => match update_fields(val) {
+            Ok(update) => Outcome::Update(update),
+            Err(message) => Outcome::Error(message),
+        },
         _ => Outcome::Update(Update {
             data: Some(value.clone()),
             ..Update::default()
@@ -104,7 +111,12 @@ pub fn interpret(value: Value) -> Outcome {
     }
 }
 
-fn update_fields(rec: &Record) -> Update {
+/// The fields of an `update` or `notify` record.
+///
+/// # Errors
+///
+/// Returns the message to show when `theme` isn't light, dark or system.
+fn update_fields(rec: &Record) -> Result<Update, String> {
     let values = match rec.get("values") {
         Some(Value::Record { val, .. }) => {
             val.iter().map(|(id, v)| (id.clone(), v.clone())).collect()
@@ -122,12 +134,27 @@ fn update_fields(rec: &Record) -> Update {
                 .map(Level::parse)
                 .unwrap_or_default(),
         });
-    Update {
+    let theme = match rec.get("theme") {
+        None => None,
+        Some(v) => Some(
+            v.as_str()
+                .ok()
+                .and_then(ThemeChoice::parse)
+                .ok_or_else(|| {
+                    format!(
+                        "theme is light, dark or system, not {}",
+                        v.to_debug_string()
+                    )
+                })?,
+        ),
+    };
+    Ok(Update {
+        theme,
         values,
         data: rec.get("data").cloned(),
         title: rec.get("title").and_then(|t| t.coerce_string().ok()),
         notice,
-    }
+    })
 }
 
 /// `{id, kind, value}`: which widget fired the hook and how.
@@ -202,5 +229,28 @@ mod tests {
             interpret(rec),
             Outcome::Update(Update { data: Some(_), .. })
         ));
+    }
+
+    #[test]
+    fn an_update_can_change_the_theme() {
+        let dark = interpret(record(&[
+            ("action", Value::test_string("update")),
+            ("theme", Value::test_string("Dark")),
+        ]));
+        assert!(matches!(
+            dark,
+            Outcome::Update(Update {
+                theme: Some(ThemeChoice::Dark),
+                ..
+            })
+        ));
+        let bad = interpret(record(&[
+            ("action", Value::test_string("update")),
+            ("theme", Value::test_string("blue")),
+        ]));
+        assert!(
+            matches!(&bad, Outcome::Error(m) if m.contains("light, dark or system")),
+            "{bad:?}"
+        );
     }
 }

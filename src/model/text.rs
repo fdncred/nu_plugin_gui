@@ -145,6 +145,20 @@ pub fn preview_file(row: &Value, cwd: &Path) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
+/// Whether the file at `path` is Markdown, which a preview shows rendered.
+///
+/// # Arguments
+///
+/// * `path` - the file, whose extension says
+///
+/// # Returns
+///
+/// `true` for a `.md` or `.markdown` file, in any case.
+pub fn is_markdown(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"))
+}
+
 /// `name` relative to `cwd`, unless it is absolute. A leading `~` is the
 /// home directory.
 pub fn resolve_path(cwd: &Path, name: &str) -> PathBuf {
@@ -251,5 +265,13 @@ mod tests {
             &Config::default(),
         );
         assert_eq!(text, "event: enter");
+    }
+
+    #[test]
+    fn markdown_is_told_by_its_extension() {
+        assert!(is_markdown(Path::new("README.md")));
+        assert!(is_markdown(Path::new("docs/Guide.MARKDOWN")));
+        assert!(!is_markdown(Path::new("notes.txt")));
+        assert!(!is_markdown(Path::new("md")));
     }
 }

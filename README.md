@@ -71,7 +71,7 @@ The terminal has to show kitty graphics, as kitty, Ghostty, WezTerm, iTerm2 and 
 | Command | Adds |
 | --- | --- |
 | `gui` | Help for the family |
-| `gui run` | Opens the window and waits. `--title`, `--size`, `--theme`, `--font-size`, `--refresh`, `--term`, `--snapshot` |
+| `gui run` | Opens the window and waits. `--title`, `--size`, `--theme`, `--font-size`, `--refresh`, `--no-settings-button`, `--term`, `--snapshot` |
 | `gui debug` | Runs without a window and replays `--events` |
 | `gui bind` | A key chord that runs a hook |
 | `gui menu` | A menu bar with submenus and shortcut keys |
@@ -85,7 +85,7 @@ The terminal has to show kitty graphics, as kitty, Ghostty, WezTerm, iTerm2 and 
 | `gui image` | An image file |
 | `gui progress` | A progress bar |
 | `gui separator` | A dividing line with an optional caption |
-| `gui preview` | The file or value behind the highlighted row of a table, tree or list, or its own `--data`. `--line-numbers` numbers the lines |
+| `gui preview` | The file or value behind the highlighted row of a table, tree or list, or its own `--data`. A Markdown file shows rendered. `--line-numbers` numbers the lines |
 | `gui log` | Lines of text, newest at the bottom |
 | `gui chart` | A bar, line, area or pie chart |
 | `gui button` | A button that runs a hook |
@@ -93,7 +93,7 @@ The terminal has to show kitty graphics, as kitty, Ghostty, WezTerm, iTerm2 and 
 | `gui checkbox`, `gui switch`, `gui radio`, `gui slider` | A checkbox, a toggle switch, radio buttons, a slider |
 | `gui select` | A dropdown with a search box |
 | `gui search` | A box that filters tables, trees, lists and logs as you type |
-| `gui table` | A table with sortable columns. `--multi` adds check boxes |
+| `gui table` | A table with sortable columns that fill its width. A sort, and widths you drag, stay when new rows arrive. `--multi` adds check boxes |
 | `gui tree` | Nested data, or a directory with `--walk` |
 | `gui list` | Items to pick one or several from |
 
@@ -125,8 +125,8 @@ Buttons, `--on-change`, `--on-select`, `--on-submit`, `gui bind`, menu items and
 | nothing | No change |
 | `{action: submit, selected?: any}` | Closes the window. `gui run` returns that `selected`, or the current selection |
 | `{action: quit}` | Closes the window |
-| `{action: update, values?: {id: value}, data?: any, title?: string}` | Sets widget values, replaces the pipeline data, retitles the window |
-| `{action: notify, message: string, level?: info\|success\|warning\|error}` | Shows a toast. It can carry `values`, `data` and `title` too |
+| `{action: update, values?: {id: value}, data?: any, title?: string, theme?: light\|dark\|system}` | Sets widget values, replaces the pipeline data, retitles the window, switches the theme |
+| `{action: notify, message: string, level?: info\|success\|warning\|error}` | Shows a toast. It can carry `values`, `data`, `title` and `theme` too |
 | anything else | Replaces the pipeline data, so every widget showing it redraws |
 
 A hook that fails shows its error in a red toast, and the window stays open. A hook started by a click, Enter or a double-click, a key bind, a menu item or a check box that runs longer than 0.3 seconds puts a "Working…" popup over the window until it returns, which also keeps clicks from queueing more hooks behind it. Hooks that run as you type, drag a slider or move through rows, and `--refresh` hooks, run without it.
@@ -191,18 +191,27 @@ ps | gui split [(gui table --columns [pid name]) (gui preview {|p| $p | to nuon 
 
 ## Keys
 
-`gui bind` and menu `key` fields take chords like `cmd-s`, `ctrl+r`, `alt-shift-x`, `f5` or `escape`. `cmd` is the Command key on macOS and the Windows or Super key elsewhere. Cmd-W or Ctrl-W closes the window unless a bind takes it.
+`gui bind` and menu `key` fields take chords like `cmd-s`, `ctrl+r`, `alt-shift-x`, `f5` or `escape`. `cmd` is the Command key on macOS and the Windows or Super key elsewhere. Cmd-W or Ctrl-W closes the window and Cmd-, or Ctrl-, opens its settings, unless a bind takes them.
+
+## Settings
+
+The button at the right of the status bar, or Cmd-, on macOS and Ctrl-, on Linux and Windows, opens the window's settings: light, dark or system theme, the font size, the text font and the code font (any installed font), whether a `--refresh` hook runs, and the settings button itself. The shortcut opens the settings when the button is hidden, and a window drawn with `--term` gets the button too, since a terminal may not pass the shortcut on.
+
+What you pick, all but the refresh switch, is saved in `nu_plugin_gui.json` in Nushell's config directory (`$env.XDG_CONFIG_HOME/nushell` when that is set), and every later window starts with it. Picking Default for a font forgets the pick. Delete the file to start over.
 
 ## Configuration
 
 ```nu
 $env.config.plugins.gui = {
-    theme: system   # light, dark or system
-    font_size: 15   # base size in pixels, 6 to 64
+    theme: system           # light, dark or system
+    font_size: 16           # base size in pixels, 6 to 64
+    font: 'Inter'           # text font; the theme's own when unset
+    mono_font: 'Menlo'      # font of previews and logs; the theme's own when unset
+    settings_button: true   # false hides the settings button
 }
 ```
 
-`gui run --theme` and `--font-size` override these for one window.
+These fill in what you haven't picked in the settings. `gui run --theme`, `--font-size` and `--no-settings-button` override both for one window.
 
 ## Limits
 
@@ -214,7 +223,7 @@ $env.config.plugins.gui = {
 
 ## Demos
 
-`examples/demos.nu` has eleven utilities, from a yes-or-no question up to a system dashboard, plus smaller demos of single features. Load them with `use examples/demos.nu *`.
+`examples/demos.nu` has twelve utilities, from a yes-or-no question up to a system dashboard, plus smaller demos of single features. Load them with `use examples/demos.nu *`.
 
 <p>
   <img src="docs/screenshots/disk.png" width="49%" alt="demo disk: a chart and a table of what takes up a folder">
@@ -228,21 +237,24 @@ $env.config.plugins.gui = {
 | `demo confirm 'Delete it?'` | A yes-or-no question that returns a bool |
 | `ls \| demo pick` | Pick a row, or several with `--multi`, from anything piped in |
 | `demo convert 1.5 GiB` | A file size in every unit, as you type |
-| `demo env` | Environment variables, filtered, with each value shown whole and closures as their source |
+| `demo env` | Environment variables, filtered, each value opened as a tree (records like `config` key by key) with the part you pick shown whole and closures as code |
 | `open --raw Cargo.toml \| demo regex` | `explore regex` rebuilt: matches and capture groups lit as you type, a quick reference, and the pattern returned |
 | `demo disk ~/Downloads` | What takes up a folder, as a chart and a table you can walk into |
-| `demo timer 25` | A countdown with a toast at zero |
+| `demo timer 25` | A countdown with Start, Stop and Reset, and a toast at zero |
 | `demo git` | Stage and unstage files with their diffs beside them |
 | `demo todo` | A to-do list kept in a nuon file |
 | `demo rename ~/Pictures` | Find-and-replace renames, plain or regex, previewed before they run |
+| `demo theme` | Every kind of control, with a switch between the light and dark themes |
 | `demo dashboard` | Memory, CPU per core, processes, disks and network, refreshing itself |
 | `demo files`, `form`, `counter`, `clock`, `procs`, `config`, `tour` | One feature each |
 
-The eleven utilities take `--term` to draw in the terminal and `--events` to run without a window. `examples/test-demos.nu` uses `--events` to check each one:
+The twelve utilities take `--term` to draw in the terminal and `--events` to run without a window. `examples/test-demos.nu` uses `--events` to check each one:
 
 ```nu
-nu --plugins '[target/release/nu_plugin_gui]' examples/test-demos.nu
+nu --plugin-config target/no-plugins.msgpackz --plugins '[target/release/nu_plugin_gui]' examples/test-demos.nu
 ```
+
+`--plugins` doesn't replace a `gui` plugin already added with `plugin add`; Nushell keeps loading that one. `--plugin-config` names a registry file that isn't there, so only this build loads.
 
 To save a demo's window as a picture, the way the screenshots here were drawn, set `$env.GUI_DEMO_SNAPSHOT = {path: shot.png, theme: light, size: [880 544]}` before running it. `theme` and `size` are optional.
 

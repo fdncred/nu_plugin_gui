@@ -25,6 +25,13 @@ use crate::ui::style::{self, Backdrop, Surface};
 /// Toggle a check box: the row's index in the full data and its new state.
 pub type OnCheck = Rc<dyn Fn(usize, bool, &mut Window, &mut App)>;
 
+/// The width of the check box column a `--multi` table starts with.
+const CHECK_COLUMN_WIDTH: f32 = 36.0;
+
+/// What a table's border and vertical scrollbar take from the width its
+/// columns can fill, so filling never makes it scroll sideways.
+const TABLE_CHROME: f32 = 16.0;
+
 /// The rows a table or list loads.
 #[derive(Debug, Clone, Copy)]
 pub struct Rows<'a> {
@@ -61,7 +68,20 @@ impl<'a> Rows<'a> {
 /// Rows of a `gui table`.
 pub struct RowsDelegate {
     pub columns: Vec<String>,
+    /// Each column's width for its content, or the width the user dragged
+    /// it to. See [`RowsDelegate::load`] for how it follows new rows.
+    natural: Vec<f32>,
+    /// The user sized the columns, so they keep their widths.
+    sized_by_user: bool,
+    /// The font size `natural` was measured at.
+    font_size: f32,
+    /// The width the table has for its columns, once it has been measured.
+    room: f32,
+    /// The widths the columns are drawn at: `natural` spread across `room`.
     widths: Vec<f32>,
+    /// The column the rows are sorted by, by name, so the sort stays when
+    /// new rows arrive.
+    sort: Option<(String, ColumnSort)>,
     /// Display text per visible row and column.
     cells: Vec<Vec<String>>,
     /// The cell values, for sorting by value instead of by text.
@@ -93,7 +113,12 @@ impl RowsDelegate {
     ) -> Self {
         Self {
             columns: Vec::new(),
+            natural: Vec::new(),
+            sized_by_user: false,
+            font_size: 0.0,
+            room: 0.0,
             widths: Vec::new(),
+            sort: None,
             cells: Vec::new(),
             raw: Vec::new(),
             source: Vec::new(),
@@ -109,7 +134,12 @@ impl RowsDelegate {
         }
     }
 
-    /// Load the visible rows.
+    /// Load the visible rows, in the order the table is sorted by.
+    ///
+    /// Column widths follow the content without jumping: they are measured
+    /// afresh when the columns or the font size change, and otherwise only
+    /// grow, so typing in a search or a `--refresh` tick doesn't shift them.
+    /// Widths the user dragged stay until the columns change.
     ///
     /// # Arguments
     ///
@@ -124,10 +154,12 @@ impl RowsDelegate {
         config: &Config,
         font_size: f32,
     ) {
-        self.columns = match wanted {
+        let columns = match wanted {
             Some(cols) => cols.to_vec(),
             None => text::columns_of(rows.all),
         };
+        let same_columns = columns == self.columns;
+        self.columns = columns;
         let nothing = Value::nothing(nu_protocol::Span::unknown());
         let (source, raw): (Vec<usize>, Vec<Vec<Value>>) = rows
             .shown()
@@ -169,15 +201,91 @@ impl RowsDelegate {
                 }) && !self.raw.is_empty()
             })
             .collect();
-        self.widths = self
+        let measured: Vec<f32> = self
             .columns
             .iter()
             .enumerate()
             .map(|(c, name)| {
                 let cells: Vec<&str> = self.cells.iter().map(|r| r[c].as_str()).collect();
-                crate::ui::style::column_width(name, &cells, font_size)
+                style::column_width(name, &cells, font_size)
             })
             .collect();
+        if !same_columns {
+            self.sized_by_user = false;
+        }
+        if !self.sized_by_user {
+            self.natural = if same_columns && font_size == self.font_size {
+                grown_widths(&self.natural, measured)
+            } else {
+                measured
+            };
+        }
+        self.font_size = font_size;
+        self.widths = self.layout();
+        self.sort = self
+            .sort
+            .take()
+            .filter(|(name, _)| self.columns.contains(name));
+        if let Some((name, sort)) = self.sort.clone() {
+            self.sort_by(&name, sort);
+        }
+    }
+
+    /// The widths to draw the columns at.
+    fn layout(&self) -> Vec<f32> {
+        if self.sized_by_user {
+            return self.natural.clone();
+        }
+        let check = if self.multi { CHECK_COLUMN_WIDTH } else { 0.0 };
+        fill_widths(&self.natural, self.room - check - TABLE_CHROME)
+    }
+
+    /// The width the table was last measured at; 0 before the first time.
+    pub fn room(&self) -> f32 {
+        self.room
+    }
+
+    /// Spread the columns across a table `width` wide.
+    ///
+    /// # Returns
+    ///
+    /// Whether the column widths changed, so the table must take them.
+    pub fn fit_to(&mut self, width: f32) -> bool {
+        self.room = width;
+        let widths = self.layout();
+        let changed = widths != self.widths;
+        self.widths = widths;
+        changed
+    }
+
+    /// Keep the widths the user dragged the columns to, the check box
+    /// column's included when the table has one.
+    pub fn set_user_widths(&mut self, widths: &[f32]) {
+        let data = widths.get(self.offset()..).unwrap_or_default();
+        if data.len() != self.columns.len() {
+            return;
+        }
+        self.natural = data.to_vec();
+        self.widths = data.to_vec();
+        self.sized_by_user = true;
+    }
+
+    /// Sort the loaded rows by the column `name`, and remember the sort for
+    /// rows that arrive later. `ColumnSort::Default` puts them back in the
+    /// order they arrived and forgets it.
+    pub fn sort_by(&mut self, name: &str, sort: ColumnSort) {
+        let Some(c) = self.columns.iter().position(|col| col == name) else {
+            return;
+        };
+        let order = sort_order(&self.raw, c, sort, &self.original);
+        self.cells = permute(std::mem::take(&mut self.cells), &order);
+        self.raw = permute(std::mem::take(&mut self.raw), &order);
+        if !self.files.is_empty() {
+            self.files = permute(std::mem::take(&mut self.files), &order);
+        }
+        self.source = order.iter().map(|i| self.source[*i]).collect();
+        self.original = order.iter().map(|i| self.original[*i]).collect();
+        self.sort = (sort != ColumnSort::Default).then(|| (name.to_string(), sort));
     }
 
     /// The files the visible rows name, for the columns that hold paths in
@@ -233,13 +341,19 @@ impl TableDelegate for RowsDelegate {
 
     fn column(&self, col_ix: usize, _: &App) -> Column {
         if self.multi && col_ix == 0 {
-            return Column::new("__check", "").width(px(36.)).resizable(false);
+            return Column::new("__check", "")
+                .width(px(CHECK_COLUMN_WIDTH))
+                .resizable(false);
         }
         let c = col_ix - self.offset();
         let name = self.columns.get(c).cloned().unwrap_or_default();
+        let sort = match &self.sort {
+            Some((sorted, sort)) if *sorted == name => *sort,
+            _ => ColumnSort::Default,
+        };
         let col = Column::new(name.clone(), name)
             .width(px(self.widths.get(c).copied().unwrap_or(100.)))
-            .sortable();
+            .sort(sort);
         if self.numeric.get(c).copied().unwrap_or(false) {
             col.text_right()
         } else {
@@ -319,31 +433,62 @@ impl TableDelegate for RowsDelegate {
         if self.multi && col_ix == 0 {
             return;
         }
-        let c = col_ix - self.offset();
-        let mut order: Vec<usize> = (0..self.cells.len()).collect();
-        match sort {
-            ColumnSort::Default => order.sort_by_key(|i| self.original[*i]),
-            ColumnSort::Ascending | ColumnSort::Descending => {
-                order.sort_by(|a, b| {
-                    let ord = self.raw[*a][c]
-                        .partial_cmp(&self.raw[*b][c])
-                        .unwrap_or(std::cmp::Ordering::Equal);
-                    if sort == ColumnSort::Descending {
-                        ord.reverse()
-                    } else {
-                        ord
-                    }
-                });
-            }
+        if let Some(name) = self.columns.get(col_ix - self.offset()).cloned() {
+            self.sort_by(&name, sort);
         }
-        self.cells = permute(std::mem::take(&mut self.cells), &order);
-        self.raw = permute(std::mem::take(&mut self.raw), &order);
-        if !self.files.is_empty() {
-            self.files = permute(std::mem::take(&mut self.files), &order);
-        }
-        self.source = order.iter().map(|i| self.source[*i]).collect();
-        self.original = order.iter().map(|i| self.original[*i]).collect();
     }
+}
+
+/// The order of `raw`'s rows sorted by column `column`: by value up or
+/// down, or back to the order they arrived in, which `original` holds.
+/// Equal values keep their order.
+///
+/// # Returns
+///
+/// `order[i]` is the index of the row that goes at `i`.
+fn sort_order(
+    raw: &[Vec<Value>],
+    column: usize,
+    sort: ColumnSort,
+    original: &[usize],
+) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..raw.len()).collect();
+    let cell = |row: usize| raw.get(row).and_then(|r| r.get(column));
+    match sort {
+        ColumnSort::Default => order.sort_by_key(|i| original.get(*i).copied().unwrap_or(*i)),
+        ColumnSort::Ascending | ColumnSort::Descending => order.sort_by(|a, b| {
+            let ord = cell(*a)
+                .partial_cmp(&cell(*b))
+                .unwrap_or(std::cmp::Ordering::Equal);
+            if sort == ColumnSort::Descending {
+                ord.reverse()
+            } else {
+                ord
+            }
+        }),
+    }
+    order
+}
+
+/// `natural` widths after new rows: each column as wide as it was or as its
+/// new content, whichever is wider. A column count that changed starts over.
+fn grown_widths(old: &[f32], measured: Vec<f32>) -> Vec<f32> {
+    if old.len() != measured.len() {
+        return measured;
+    }
+    old.iter().zip(measured).map(|(a, b)| a.max(b)).collect()
+}
+
+/// Column widths that fill `room`: the extra width shared in proportion to
+/// each column's own, so a wide column grows most. Columns that already
+/// fill it keep their widths, and the table scrolls sideways.
+fn fill_widths(natural: &[f32], room: f32) -> Vec<f32> {
+    let total: f32 = natural.iter().sum();
+    if total <= 0.0 || room <= total {
+        return natural.to_vec();
+    }
+    let scale = room / total;
+    natural.iter().map(|w| (w * scale).floor()).collect()
 }
 
 /// `items` in `order`, where `order[i]` is the index of the item that goes
@@ -477,7 +622,12 @@ mod tests {
 
     use nu_protocol::{Config, Record, Value};
 
-    use super::{ItemsDelegate, Rows, RowsDelegate, permute};
+    use gpui::component::table::ColumnSort;
+
+    use super::{
+        ItemsDelegate, Rows, RowsDelegate, TABLE_CHROME, fill_widths, grown_widths, permute,
+        sort_order,
+    };
     use crate::model::ls_colors::{FileColors, FileRef};
 
     fn file_row(name: &str, kind: Option<&str>) -> Value {
@@ -573,5 +723,106 @@ mod tests {
         plain.load(shown, Some("type"), &config);
         assert_eq!(plain.items, ["file"]);
         assert!(plain.files.is_empty(), "no LS_COLORS, no lookups");
+    }
+
+    fn sized(n: i64) -> Value {
+        let mut row = Record::new();
+        row.push("n", Value::test_int(n));
+        row.push("text", Value::test_string("x".repeat(n as usize)));
+        Value::test_record(row)
+    }
+
+    #[test]
+    fn rows_sort_by_value_and_back_to_arrival() {
+        let raw = vec![
+            vec![Value::test_int(2)],
+            vec![Value::test_int(3)],
+            vec![Value::test_int(1)],
+        ];
+        let arrival = [0, 1, 2];
+        assert_eq!(
+            sort_order(&raw, 0, ColumnSort::Ascending, &arrival),
+            [2, 0, 1]
+        );
+        assert_eq!(
+            sort_order(&raw, 0, ColumnSort::Descending, &arrival),
+            [1, 0, 2]
+        );
+        assert_eq!(
+            sort_order(&raw, 0, ColumnSort::Default, &[2, 0, 1]),
+            [1, 2, 0]
+        );
+    }
+
+    #[test]
+    fn a_sort_stays_when_new_rows_arrive() {
+        let config = Config::default();
+        let mut table = RowsDelegate::new(false, None, None, Arc::default());
+        let first = [sized(1), sized(3), sized(2)];
+        table.load(Rows::new(&first, &[0, 1, 2], &[]), None, &config, 15.0);
+        table.sort_by("n", ColumnSort::Descending);
+        assert_eq!(table.source, [1, 2, 0]);
+
+        let next = [sized(5), sized(4), sized(6)];
+        table.load(Rows::new(&next, &[0, 1, 2], &[]), None, &config, 15.0);
+        assert_eq!(table.source, [2, 0, 1], "still biggest first");
+        table.sort_by("n", ColumnSort::Default);
+        assert_eq!(table.source, [0, 1, 2]);
+        table.load(Rows::new(&next, &[0, 1, 2], &[]), None, &config, 15.0);
+        assert_eq!(table.source, [0, 1, 2], "the default sort is forgotten");
+    }
+
+    #[test]
+    fn widths_grow_with_content_but_never_shrink_on_reload() {
+        assert_eq!(
+            grown_widths(&[100.0, 50.0], vec![80.0, 70.0]),
+            [100.0, 70.0]
+        );
+        assert_eq!(grown_widths(&[100.0], vec![80.0, 70.0]), [80.0, 70.0]);
+
+        let config = Config::default();
+        let mut table = RowsDelegate::new(false, None, None, Arc::default());
+        let wide = [sized(40)];
+        let narrow = [sized(1)];
+        table.load(Rows::new(&wide, &[0], &[]), None, &config, 15.0);
+        let measured = table.natural.clone();
+        table.load(Rows::new(&narrow, &[0], &[]), None, &config, 15.0);
+        assert_eq!(
+            table.natural, measured,
+            "a search that hides rows keeps widths"
+        );
+        table.load(Rows::new(&narrow, &[0], &[]), None, &config, 20.0);
+        assert!(
+            table.natural[1] < measured[1],
+            "a new font size measures again"
+        );
+    }
+
+    #[test]
+    fn columns_fill_the_table_unless_the_user_sized_them() {
+        assert_eq!(fill_widths(&[100.0, 50.0], 300.0), [200.0, 100.0]);
+        assert_eq!(
+            fill_widths(&[100.0, 50.0], 120.0),
+            [100.0, 50.0],
+            "too narrow"
+        );
+
+        let config = Config::default();
+        let mut table = RowsDelegate::new(true, None, None, Arc::default());
+        let rows = [sized(1)];
+        table.load(Rows::new(&rows, &[0], &[]), None, &config, 15.0);
+        let natural: f32 = table.natural.iter().sum();
+        let room = natural * 2.0 + 36.0 + TABLE_CHROME;
+        assert!(table.fit_to(room));
+        let filled: f32 = table.widths.iter().sum();
+        assert!((filled - natural * 2.0).abs() <= table.widths.len() as f32);
+        assert!(!table.fit_to(room), "the same width changes nothing");
+
+        // The check box column comes first in what the table reports.
+        table.set_user_widths(&[36.0, 90.0, 40.0]);
+        assert_eq!(table.widths, [90.0, 40.0]);
+        assert!(!table.fit_to(room * 2.0), "dragged widths stay");
+        table.load(Rows::new(&rows, &[0], &[]), None, &config, 15.0);
+        assert_eq!(table.widths, [90.0, 40.0], "and survive new rows");
     }
 }

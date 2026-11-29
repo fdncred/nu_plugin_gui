@@ -25,11 +25,12 @@ use futures::StreamExt;
 use futures::channel::mpsc::UnboundedReceiver;
 use gpui::component::{Theme, ThemeMode};
 use gpui::{
-    ActivationPolicy, AnyWindowHandle, App, AppContext, QuitMode, TitlebarOptions, WeakEntity,
-    WindowBounds, WindowOptions, px, size,
+    ActivationPolicy, AnyWindowHandle, App, AppContext, Global, QuitMode, SharedString,
+    TitlebarOptions, WeakEntity, WindowBounds, WindowOptions, px, size,
 };
 
-use crate::runtime::{CallRequest, Launch, ThemeChoice, UiMessage};
+use crate::model::theme::ThemeChoice;
+use crate::runtime::{CallRequest, Launch, UiMessage, WindowSettings};
 use platform::HybridPlatform;
 use term::TermWindowConfig;
 use window::GuiWindow;
@@ -64,6 +65,11 @@ pub fn run(mut rx: UnboundedReceiver<UiMessage>) {
         .with_assets(assets)
         .run(move |cx: &mut App| {
             gpui::init(cx);
+            let theme = Theme::global(cx);
+            cx.set_global(DefaultFonts {
+                text: theme.font_family.clone(),
+                mono: theme.mono_font_family.clone(),
+            });
             cx.set_quit_mode(QuitMode::Explicit);
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
@@ -127,7 +133,7 @@ fn open(mut launch: Launch, platform: &HybridPlatform, windows: &Windows, cx: &m
         // shouldn't put one there.
         cx.set_activation_policy(ActivationPolicy::Accessory);
     }
-    apply_theme(launch.settings.theme, launch.settings.font_size, cx);
+    apply_theme(&launch.settings, cx);
     let (width, height) = match &term {
         Some(term) => term.view.logical_size(),
         None => launch
@@ -185,14 +191,51 @@ fn close(token: u64, windows: &Windows, cx: &mut App) {
         .update(cx, |_, window, _| window.remove_window());
 }
 
-fn apply_theme(choice: ThemeChoice, font_size: f32, cx: &mut App) {
-    let mode = match choice {
+/// The fonts the theme came with, which a window without fonts of its own
+/// goes back to. The theme is the app's, so another window may have
+/// changed them.
+struct DefaultFonts {
+    text: SharedString,
+    mono: SharedString,
+}
+
+impl Global for DefaultFonts {}
+
+/// The monospace text of previews and logs, for a base font size: 13 at
+/// the default 16, as gpui-component sets it, and in proportion otherwise.
+fn mono_font_size(font_size: f32) -> f32 {
+    font_size * 13.0 / 16.0
+}
+
+/// Draw every window in the theme, font size and fonts of `settings`. The
+/// theme is the app's, so all open windows take them.
+fn apply_theme(settings: &WindowSettings, cx: &mut App) {
+    let mode = match settings.theme {
         ThemeChoice::Light => ThemeMode::Light,
         ThemeChoice::Dark => ThemeMode::Dark,
         ThemeChoice::System => ThemeMode::from(cx.window_appearance()),
     };
     Theme::change(mode, None, cx);
+    let (text, mono) = cx
+        .try_global::<DefaultFonts>()
+        .map(|fonts| (fonts.text.clone(), fonts.mono.clone()))
+        .unwrap_or_default();
+    let font_size = settings.font_size;
     Theme::update(cx, |theme| {
         theme.font_size = px(font_size);
+        theme.mono_font_size = px(mono_font_size(font_size));
+        theme.font_family = settings.font.clone().map_or(text, SharedString::from);
+        theme.mono_font_family = settings.mono_font.clone().map_or(mono, SharedString::from);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mono_font_size;
+
+    #[test]
+    fn monospace_text_follows_the_font_size() {
+        assert_eq!(mono_font_size(16.0), 13.0, "gpui-component's own size");
+        assert_eq!(mono_font_size(32.0), 26.0);
+    }
 }

@@ -18,6 +18,7 @@ use super::app::GuiApp;
 use super::hooks::{self, Level, Notice, Outcome, Update};
 use super::ls_colors::FileColors;
 use super::text;
+use super::theme::ThemeChoice;
 use super::tree::{self, TreeNode};
 use super::type_colors::TypeColors;
 use super::widget::{Kind, LabelPlacement, Widget};
@@ -83,6 +84,8 @@ pub enum Effect {
     },
     Notify(Notice),
     Title(String),
+    /// Draw the window in this theme.
+    Theme(ThemeChoice),
     /// Close the window; [`Session::result`] is the record `gui run` returns.
     Close,
 }
@@ -138,6 +141,8 @@ pub struct Session {
     finish: Option<Finish>,
     /// Notices shown so far, for `gui debug`.
     pub notices: Vec<Notice>,
+    /// The theme a hook last asked for, for `gui debug`.
+    theme: Option<ThemeChoice>,
     /// `LS_COLORS` for the file names in tables, lists and directory trees;
     /// `None` when `$env.config.ls.use_ls_colors` is off.
     file_colors: Option<FileColors>,
@@ -177,9 +182,15 @@ impl Session {
             last_selectable: None,
             finish: None,
             notices: Vec::new(),
+            theme: None,
             file_colors: None,
             type_colors: Arc::default(),
         }
+    }
+
+    /// The theme a hook last asked for; `None` when none has.
+    pub fn theme(&self) -> Option<ThemeChoice> {
+        self.theme
     }
 
     /// Set the colors the view draws with.
@@ -734,6 +745,10 @@ impl Session {
         }
         for (id, value) in update.values {
             effects.extend(self.set_value(&id, value));
+        }
+        if let Some(theme) = update.theme {
+            self.theme = Some(theme);
+            effects.push(Effect::Theme(theme));
         }
         if let Some(title) = update.title {
             self.title = Some(title.clone());
@@ -1449,6 +1464,7 @@ mod tests {
     use nu_protocol::{Config, Record, Value};
 
     use super::{Event, Session, normalize_chord};
+    use crate::model::theme::ThemeChoice;
     use crate::model::widget::{ChoiceOptions, Kind, TableOptions};
     use crate::model::{GuiApp, Widget};
 
@@ -1466,6 +1482,21 @@ mod tests {
         let mut session = Session::new(app, PathBuf::from("."), Arc::new(Config::default()), None);
         let _ = session.start();
         session
+    }
+
+    #[test]
+    fn a_hook_can_change_the_theme() {
+        let mut s = table_session();
+        assert_eq!(s.theme(), None);
+        let mut update = Record::new();
+        update.push("action", Value::test_string("update"));
+        update.push("theme", Value::test_string("dark"));
+        let effects = s.hook_done(Ok(Value::test_record(update)));
+        assert!(matches!(
+            effects.as_slice(),
+            [super::Effect::Theme(ThemeChoice::Dark)]
+        ));
+        assert_eq!(s.theme(), Some(ThemeChoice::Dark));
     }
 
     #[test]

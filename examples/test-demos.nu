@@ -2,7 +2,11 @@
 # replays `gui debug` events, and the test checks what it returns or what
 # it did to the files. A hook that fails makes its demo fail.
 #
-#   nu --plugins '[target/release/nu_plugin_gui]' examples/test-demos.nu
+#   nu --plugin-config target/no-plugins.msgpackz --plugins '[target/release/nu_plugin_gui]' examples/test-demos.nu
+#
+# `--plugins` doesn't replace a `gui` plugin already added with `plugin add`:
+# Nushell keeps loading that one. `--plugin-config` names a registry file
+# that isn't there, so only this build loads.
 
 use std/assert
 use demos.nu *
@@ -48,11 +52,17 @@ def "test env" [] {
     let picked = demo env --events [{change: find, value: AAA_GUI} {select: vars, index: $index} {submit: vars}]
     assert equal $picked.value '{|x| $x + 1 }'
 
-    # The search looks at the shown columns, not the hidden `code: true`
-    # that would let the closure through.
+    # The search looks at the shown columns only.
     $env.GUI_TEST_TRUTH = 'truthy'
     let picked = demo env --events [{change: find, value: tru} {submit: vars}]
     assert ($"($picked.name) ($picked.value)" | str contains --ignore-case tru)
+
+    # A record's closures read as code, not quoted strings. Its tree and the
+    # preview of the node picked in it run too: `show` fails on their errors.
+    $env.AAA_GUI_TEST_RECORD = {on: {|x| $x }, n: 1}
+    let index = $env | columns | sort | enumerate | where item == AAA_GUI_TEST_RECORD | get 0.index
+    let picked = demo env --events [{change: find, value: AAA_GUI_TEST_REC} {select: vars, index: $index} {submit: vars}]
+    assert ($picked.value | str contains 'on: {|x| $x }')
 }
 
 def "test regex" [] {
@@ -85,19 +95,25 @@ def "test disk" [] {
 }
 
 def "test timer" [] {
-    let two = demo timer 1 --events [{change: running, value: true} {refresh: true} {refresh: true}]
+    let two = demo timer 1 --events [{click: start} {refresh: true} {refresh: true}]
     assert equal $two.values.left '00:58'
-    assert equal $two.values.running true
-    let reset = demo timer 1 --events [{change: running, value: true} {refresh: true} {click: reset}]
+    assert equal $two.values.state Running
+    let stopped = demo timer 1 --events [{click: start} {refresh: true} {click: stop} {refresh: true}]
+    assert equal $stopped.values.left '00:59'
+    assert equal $stopped.values.state Stopped
+    let reset = demo timer 1 --events [{click: start} {refresh: true} {click: reset}]
     assert equal $reset.values.left '01:00'
-    assert equal $reset.values.running false
+    assert equal $reset.values.state Stopped
     let longer = demo timer 1 --events [{change: minutes, value: 5}]
     assert equal $longer.values.left '05:00'
     let ticks = 1..60 | each { {refresh: true} }
-    let done = demo timer 1 --events ([{change: running, value: true}] | append $ticks)
+    let done = demo timer 1 --events ([{click: start}] | append $ticks)
     assert equal $done.values.left '00:00'
-    assert equal $done.values.running false
+    assert equal $done.values.state Done
     assert equal ($done.notices | where level == success | get message) ["Time's up!"]
+    # Start after the end counts down from the top again.
+    let again = demo timer 1 --events ([{click: start}] | append $ticks | append [{click: start} {refresh: true}])
+    assert equal $again.values.left '00:59'
 }
 
 def "test git" [] {
@@ -159,6 +175,15 @@ def "test rename" [] {
     rm --trash --recursive $dir
 }
 
+def "test theme" [] {
+    let dark = demo theme --events [{change: dark, value: true}]
+    assert equal $dark.theme dark
+    let light = demo theme --dark --events [{change: dark, value: false}]
+    assert equal $light.theme light
+    assert equal (demo theme --events [{change: dark, value: true} {change: dark, value: false}] | get theme) light
+    assert equal (demo theme --events [{click: primary}] | get notices.0.message) 'Primary pressed'
+}
+
 def "test dashboard" [] {
     let state = demo dashboard --events [
         {refresh: true} {key: ctrl-r} {menu: menu, path: [View 'Refresh now']} {page: tab-0, index: 1}
@@ -170,7 +195,7 @@ def "test dashboard" [] {
 }
 
 def main [] {
-    let tests = [confirm pick convert env regex disk timer git todo rename dashboard]
+    let tests = [confirm pick convert env regex disk timer git todo rename theme dashboard]
     mut failed = []
     for name in $tests {
         let started = date now
@@ -186,6 +211,7 @@ def main [] {
                 git => { test git }
                 todo => { test todo }
                 rename => { test rename }
+                theme => { test theme }
                 dashboard => { test dashboard }
             }
             true

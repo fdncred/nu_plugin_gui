@@ -47,7 +47,7 @@ pub fn drain(
                 let result = eval(&closure, input);
                 queue.extend(session.source_done(&id, generation, result));
             }
-            Effect::Notify(_) | Effect::Title(_) | Effect::Close => {}
+            Effect::Notify(_) | Effect::Title(_) | Effect::Theme(_) | Effect::Close => {}
         }
     }
     Ok(())
@@ -230,6 +230,12 @@ pub fn debug_record(session: &Session) -> Value {
                 .collect(),
             span,
         ),
+    );
+    rec.push(
+        "theme",
+        session
+            .theme()
+            .map_or_else(|| Value::nothing(span), |t| Value::string(t.name(), span)),
     );
     rec.push(
         "notices",

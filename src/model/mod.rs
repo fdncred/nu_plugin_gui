@@ -5,6 +5,8 @@
 //! - [`session`]: one window's state machine, driven by the GPUI view and
 //!   by `gui debug`.
 //! - [`hooks`]: what a hook's return value means.
+//! - [`theme`]: which theme a window draws in.
+//! - [`saved`]: the settings picked in a window, kept for later ones.
 //! - [`paint`]: styled text, from ANSI escapes ([`ansi`]), syntax
 //!   highlighting ([`syntax`]), `LS_COLORS` ([`ls_colors`]) and
 //!   `color_config` ([`type_colors`]).
@@ -15,10 +17,12 @@ pub mod drive;
 pub mod hooks;
 pub mod ls_colors;
 pub mod paint;
+pub mod saved;
 pub mod session;
 pub mod size;
 pub mod syntax;
 pub mod text;
+pub mod theme;
 pub mod tree;
 pub mod type_colors;
 pub mod widget;

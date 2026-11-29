@@ -10,7 +10,7 @@ export def "demo files" [dir: path = .] {
     | sort-by type name
     | gui split --sizes ['40%' '1fr'] [
         (gui table --columns [name type size])
-        (gui preview)
+        (gui preview --line-numbers)
     ]
     | gui label --status (tilde $env.PWD)
     | show Files false null
@@ -83,12 +83,13 @@ export def "demo procs" [] {
 }
 
 # Browse nested data, such as your config, in your `color_config` colors:
-# values in the tree by type, and the preview as `nu-highlight` colors it.
+# values in the tree by type, and the preview as `nu-highlight` colors it,
+# closures included.
 export def "demo config" [] {
     $env.config
     | gui split --sizes ['35%' '1fr'] [
         (gui tree --id tree)
-        (gui preview --from tree {|node| $node | to nuon --indent 2 --serialize | nu-highlight })
+        (gui preview --line-numbers --from tree {|node| nuon-code $node | nu-highlight })
     ]
     | gui search --placeholder 'filter top-level keys'
     | show Config false null
@@ -131,6 +132,7 @@ def show [
     term: bool
     events: any
     --size: any
+    --theme: any
     --refresh: any
     hook?: closure
 ] {
@@ -156,11 +158,12 @@ def show [
         # A flag given null is left out, but a closure argument can't be.
         let shot = $env.GUI_DEMO_SNAPSHOT?
         let size = $shot.size? | default $size
+        let theme = $shot.theme? | default $theme
         if $hook == null {
-            $gui | gui run --title $title --term=$term --size=$size --snapshot=$shot.path? --theme=$shot.theme?
+            $gui | gui run --title $title --term=$term --size=$size --snapshot=$shot.path? --theme=$theme
         } else {
             $gui
-            | gui run --title $title --term=$term --size=$size --snapshot=$shot.path? --theme=$shot.theme? --refresh=$refresh $hook
+            | gui run --title $title --term=$term --size=$size --snapshot=$shot.path? --theme=$theme --refresh=$refresh $hook
         }
     }
 }
@@ -260,9 +263,34 @@ export def "demo convert" [
     try { $"($done.values.amount | str trim)($done.values.unit)" | into filesize }
 }
 
+# Every closure in `value`, records and lists searched, in the order
+# `to nuon` writes them.
+def closures-in [value: any]: nothing -> list {
+    let kind = $value | describe
+    if $kind == closure {
+        [$value]
+    } else if ($kind | str starts-with record) {
+        $value | values | each {|v| closures-in $v } | flatten
+    } else if ($kind | str starts-with list) or ($kind | str starts-with table) {
+        $value | each {|v| closures-in $v } | flatten
+    } else {
+        []
+    }
+}
+
+# `value` as NUON with each closure written as its source, not as the quoted
+# string `to nuon --serialize` makes of it, so `nu-highlight` colors closures
+# as code. Each closure's quoted form is swapped for its source in turn.
+def nuon-code [value: any]: nothing -> string {
+    let nuon = $value | to nuon --indent 2 --serialize
+    closures-in $value | reduce --fold $nuon {|closure, text|
+        $text | str replace ($closure | to nuon --serialize) (view source $closure)
+    }
+}
+
 # A value as text: strings as they are, lists one item a line, anything else
-# as NUON. Closures show their source, as `to json --serialize` writes them.
-# `code` says the text is NUON, which `nu-highlight` can color.
+# as NUON with closures as their source (see `nuon-code`). `code` says the
+# text is Nushell, which `nu-highlight` can color.
 def value-text [value: any] {
     let kind = $value | describe
     if $kind == string {
@@ -271,19 +299,26 @@ def value-text [value: any] {
         {text: (view source $value), code: true}
     } else if ($kind | str starts-with list) {
         let lines = $value | each {|v|
-            try { $v | into string } catch { $v | to nuon --serialize }
+            try { $v | into string } catch { nuon-code $v }
         }
         {text: ($lines | str join (char nl)), code: false}
     } else {
         try {
-            {text: ($value | to nuon --serialize --indent 2), code: true}
+            {text: (nuon-code $value), code: true}
         } catch {
             {text: $kind, code: false}
         }
     }
 }
 
-# Browse environment variables: filter, read a whole value, return the picked one.
+# `value` for a preview: its text, colored by `nu-highlight` when it is code.
+def value-view [value: any]: nothing -> string {
+    let shown = value-text $value
+    if $shown.code { $shown.text | nu-highlight } else { $shown.text }
+}
+
+# Browse environment variables: filter, open a value as a tree (records
+# such as `config` key by key), read the part you pick, return a variable.
 #
 #   demo env | get value
 export def "demo env" [
@@ -294,13 +329,16 @@ export def "demo env" [
     | transpose name value
     | each {|v|
         let shown = value-text $v.value
-        {name: $v.name, value: $shown.text, code: $shown.code}
+        {name: $v.name, value: $shown.text, raw: $v.value}
     }
     | sort-by name
     | gui search --id find --for [vars] --columns [name value] --placeholder 'Filter names and values' --focus
     | gui split --sizes ['45%' '1fr'] [
         (gui table --id vars --columns [name value])
-        (gui preview --from vars {|v| if $v.code { $v.value | nu-highlight } else { $v.value } })
+        (gui split --vertical --sizes ['45%' '1fr'] [
+            (gui tree --id tree --from vars {|v| $v.raw })
+            (gui preview --from tree {|node| value-view $node })
+        ])
     ]
     | gui label 'Double-click or Enter returns a variable' --status
     | show Environment $term $events --size [960 600]
@@ -577,32 +615,38 @@ def clock-seconds [clock: string] {
     $parts.0 * 60 + $parts.1
 }
 
-# A countdown timer: set the minutes, switch it on, get a toast at zero.
+# A countdown timer: set the minutes, press Start, get a toast at zero.
 export def "demo timer" [
     minutes: int = 25
     --term          # Draw in the terminal.
     --events: list  # Replay these gui debug events instead of showing it.
 ] {
+    # The `state` label says whether it runs, and the tick reads it there.
     let tick = {|s|
-        if not $s.values.running { return null }
+        if $s.values.state != Running { return null }
         let total = $s.values.minutes * 60
         let left = (clock-seconds $s.values.left) - 1
         if $left <= 0 {
             return {
                 action: notify, message: "Time's up!", level: success
-                values: {running: false, left: (clock 0), bar: 1.0}
+                values: {state: Done, left: (clock 0), bar: 1.0}
             }
         }
         {action: update, values: {left: (clock $left), bar: (1 - $left / $total)}}
     }
-    let reset = {|s| {action: update, values: {running: false, left: (clock ($s.values.minutes * 60)), bar: 0.0}} }
+    let reset = {|s| {action: update, values: {state: Stopped, left: (clock ($s.values.minutes * 60)), bar: 0.0}} }
     gui label (clock ($minutes * 60)) --id left --size h1
     | gui progress --id bar --value 0
     | gui slider --id minutes --min 1 --max 90 --value $minutes --on-change $reset
     | gui label --from minutes {|m| $"($m) minutes" } --muted
     | gui row [
-        (gui switch Running --id running)
+        (gui button Start --id start --variant primary {|s|
+            # A finished countdown starts again from the top.
+            if $s.values.state == Done { do $reset $s | update values.state Running } else { {action: update, values: {state: Running}} }
+        })
+        (gui button Stop --id stop {|| {action: update, values: {state: Stopped}} })
         (gui button Reset --id reset $reset)
+        (gui label Stopped --id state --muted)
     ]
     | show Timer $term $events --size [380 300] --refresh 1sec $tick
 }
@@ -768,6 +812,53 @@ export def "demo rename" [
     | gui label (tilde $dir) --status
     | show 'Rename files' $term $events --size [820 560]
     ls $dir | where type == file | get name | path basename
+}
+
+# Every kind of control, to see the light and dark themes. The Dark mode
+# switch flips between them; the settings button or Cmd-, (Ctrl-, on Linux
+# and Windows) also picks one, or follows the system. Returns the values.
+export def "demo theme" [
+    --dark          # Start in the dark theme.
+    --term          # Draw in the terminal.
+    --events: list  # Replay these gui debug events instead of showing it.
+] {
+    let flip = {|s| {action: update, theme: (if $s.values.dark { 'dark' } else { 'light' })} }
+    let files = [
+        [name type size modified];
+        [README.md file 14.8kB 2026-11-28]
+        [src dir 288B 2026-11-29]
+        [Cargo.toml file 4.0kB 2026-11-29]
+        [notes.txt file 1.2kB 2026-11-20]
+    ]
+    let done = gui row [
+        (gui label 'Controls' --size h2)
+        (gui switch 'Dark mode' --id dark --checked=$dark --on-change $flip)
+    ]
+    | gui row [
+        (gui button Primary --id primary --variant primary {|| {action: notify, message: 'Primary pressed', level: success} })
+        (gui button Default --id default {|| {action: notify, message: 'Default pressed', level: info} })
+        (gui button Outline --id outline --variant outline {|| null })
+        (gui button Ghost --id ghost --variant ghost {|| null })
+        (gui button Danger --id danger --variant danger {|| {action: notify, message: 'Danger pressed', level: error} })
+    ]
+    | gui split --sizes ['50%' '1fr'] [
+        (gui form [
+            (gui textbox --id name --label Name --placeholder 'Ada Lovelace')
+            (gui select [Small Medium Large] --id size --label Size --selected 1)
+            (gui slider --id volume --label Volume --min 0 --max 100 --value 60)
+            (gui radio [One Two Three] --id pick --label Pick --horizontal --selected 0)
+        ])
+        (gui column [
+            (gui checkbox 'A checkbox' --id check --checked)
+            (gui switch 'A switch' --id toggle)
+            (gui progress --id bar --value 0.6 --label Progress)
+            (gui label 'Muted text' --muted)
+            (gui table --id files --data $files)
+        ])
+    ]
+    | gui label 'A status line' --status
+    | show Theme $term $events --size [900 600] --theme (if $dark { 'dark' } else { 'light' })
+    if $events != null { $done } else { $done.values }
 }
 
 # One look at the machine: memory, CPU, processes, disks, network.

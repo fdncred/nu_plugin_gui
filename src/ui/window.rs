@@ -6,7 +6,7 @@
 //! those entities (tracked by the session's revision counters), and their
 //! events flow back as session [`Event`]s.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use futures::channel::oneshot;
 use gpui::base::actions::Confirm;
+use gpui::base::{ScrollBounce, Tree as TreeView, TreeEvent};
 use gpui::component::button::{Button, ButtonVariants as _};
 use gpui::component::chart::{AreaChart, BarChart, LineChart, PieChart};
 use gpui::component::checkbox::Checkbox;
@@ -27,7 +28,9 @@ use gpui::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui::component::notification::Notification;
 use gpui::component::progress::Progress;
 use gpui::component::radio::RadioGroup;
-use gpui::component::scroll::ScrollableElement as _;
+use gpui::component::scroll::{
+    ScrollableElement as _, Scrollbar, ScrollbarAxis, ScrollbarHandle, ScrollbarMode,
+};
 use gpui::component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use gpui::component::separator::Separator;
 use gpui::component::slider::{Slider, SliderEvent, SliderState};
@@ -36,19 +39,24 @@ use gpui::component::switch::Switch;
 use gpui::component::tab::{Tab, TabBar};
 use gpui::component::table::{DataTable, TableEvent, TableState};
 use gpui::component::text::{TextView, TextViewState};
-use gpui::component::tree::{TreeItem, TreeState, tree};
+use gpui::component::tree::{TreeItem, TreeState};
 use gpui::component::{
-    ActiveTheme as _, Disableable as _, IndexPath, Sizable as _, StyledExt as _, Theme,
-    WindowExt as _, h_flex, h_resizable, resizable_panel, v_flex, v_resizable,
+    ActiveTheme as _, Disableable as _, IconName, IndexPath, InteractiveElementExt as _,
+    Sizable as _, Size as ComponentSize, StyledExt as _, Theme, WindowExt as _, h_flex,
+    h_resizable, resizable_panel, v_flex, v_resizable,
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, FontWeight, HighlightStyle,
-    InteractiveElement, IntoElement, KeyDownEvent, KeybindingKeystroke, Keystroke, MouseDownEvent,
-    ObjectFit, ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
-    Styled, StyledImage as _, StyledText, Subscription, Task, Window, div, img, px, relative,
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Font, FontStyle, FontWeight,
+    HighlightStyle, Hsla, InteractiveElement, IntoElement, KeyDownEvent, KeybindingKeystroke,
+    Keystroke, ListAlignment, ListHorizontalSizingBehavior, ListState as LinesState,
+    MouseDownEvent, ObjectFit, ParentElement, Pixels, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, StyleRefinement, Styled, StyledImage as _, StyledText,
+    Subscription, Task, TextRun, UniformListScrollHandle, Window, canvas, div, img, list, px,
+    relative, uniform_list,
 };
 use nu_protocol::{Span, Value};
+use unicode_width::UnicodeWidthStr as _;
 
 use super::controls::{ItemsDelegate, OnCheck, Rows, RowsDelegate};
 use super::style;
@@ -56,9 +64,11 @@ use crate::model::Session;
 use crate::model::hooks::Level;
 use crate::model::ls_colors::NameStyles;
 use crate::model::paint::{Painted, Spans, Style as TermStyle};
+use crate::model::saved::{Pick, SavedSettings};
 use crate::model::session::{Effect, Event, slider_value};
 use crate::model::size::Size;
 use crate::model::text;
+use crate::model::theme::ThemeChoice;
 use crate::model::tree::TreeNode;
 use crate::model::widget::{ChartKind, Kind, LabelPlacement, MenuItem, Variant, Widget};
 use crate::model::{ansi, syntax};
@@ -66,6 +76,32 @@ use crate::runtime::{CallError, CallRequest, Launch, WindowSettings};
 
 /// Key context of the window, for key bindings.
 const KEY_CONTEXT: &str = "NuGui";
+
+/// The keys that open the settings, as the settings and the button's
+/// tooltip name them: the platform's settings shortcut.
+const SETTINGS_KEYS: &str = if cfg!(target_os = "macos") {
+    "Cmd-,"
+} else {
+    "Ctrl-,"
+};
+
+/// The font sizes the settings step between, in pixels.
+const SETTINGS_FONT_SIZES: std::ops::RangeInclusive<f32> = 8.0..=32.0;
+
+/// The first item of a font picker: the theme's own font.
+const DEFAULT_FONT: &str = "Default";
+
+/// A font picker in the settings: installed fonts, [`DEFAULT_FONT`] first.
+type FontPicker = Entity<SelectState<SearchableVec<String>>>;
+
+/// Which font a picker sets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FontRole {
+    /// Labels, tables, buttons and inputs.
+    Text,
+    /// Previews and logs.
+    Mono,
+}
 
 /// How long a hook runs before the window says it is working. Most hooks
 /// finish well inside it, and a popup that flashes is worse than none.
@@ -79,7 +115,8 @@ enum Control {
     Slider(Entity<SliderState>),
     Table(Entity<TableState<RowsDelegate>>),
     List(Entity<ListState<ItemsDelegate>>),
-    Tree(Entity<TreeState>, TreeColors),
+    Tree(TreeControl),
+    Preview(PreviewControl),
     Log(ScrollHandle),
     /// Parsed Markdown. The state parses in the background and keeps the
     /// parsed document across renders; new text from a hook reparses it.
@@ -115,6 +152,131 @@ impl TreeColors {
             TreeColors::Plain => None,
         }
     }
+}
+
+/// What starts a tree row: an open folder's marker, a closed one's, and a
+/// leaf's blank.
+const TREE_OPEN: &str = "▾ ";
+const TREE_SHUT: &str = "▸ ";
+const TREE_LEAF: &str = "  ";
+
+/// How far past the view a preview's wrapped lines are laid out ahead, so
+/// scrolling doesn't show them appear.
+const PREVIEW_OVERDRAW: f32 = 400.;
+
+/// A tree row's room past its label: the row's own right padding.
+const TREE_ROW_END: f32 = 12.;
+
+/// A tree's GPUI state.
+struct TreeControl {
+    state: Entity<TreeState>,
+    colors: TreeColors,
+    /// Scrolls all the rows sideways together when a label is wider than
+    /// the tree.
+    sideways: ScrollHandle,
+    /// How wide the open rows draw, kept until rows open, close or change.
+    /// A `Cell` can be replaced through the shared reference that rendering
+    /// has to the controls.
+    width: Cell<Option<RowsWidth>>,
+}
+
+/// How wide a tree's open rows draw, in the font they were measured in.
+struct RowsWidth {
+    family: SharedString,
+    size: Pixels,
+    width: Pixels,
+}
+
+impl TreeControl {
+    /// How wide the rows must be for the widest open one to show whole: the
+    /// last measure while the rows and the font stay the same.
+    fn width(&self, family: &SharedString, size: Pixels, window: &Window, cx: &App) -> Pixels {
+        let measured = match self.width.take() {
+            Some(last) if last.family == *family && last.size == size => last,
+            _ => RowsWidth {
+                family: family.clone(),
+                size,
+                width: self.measure(&gpui::font(family.clone()), size, window, cx),
+            },
+        };
+        let width = measured.width;
+        self.width.set(Some(measured));
+        width
+    }
+
+    fn measure(&self, font: &Font, size: Pixels, window: &Window, cx: &App) -> Pixels {
+        let marker = [TREE_OPEN, TREE_SHUT, TREE_LEAF]
+            .into_iter()
+            .map(|m| label_width(m.into(), None, font, size, window))
+            .max()
+            .unwrap_or_default();
+        let state = self.state.read(cx);
+        // `entry` is `None` past the last open row, which ends the walk.
+        let widest = (0..)
+            .map_while(|ix| state.entry(ix))
+            .map(|entry| {
+                let item = entry.item();
+                let style = self.colors.of(&item.id);
+                tree_indent(entry.depth())
+                    + label_width(item.label.clone(), style, font, size, window)
+            })
+            .max()
+            .unwrap_or_default();
+        // The up-and-down scrollbar covers the rows' right edge.
+        widest + marker + px(TREE_ROW_END) + Scrollbar::width()
+    }
+}
+
+/// How far in a tree row starts, `depth` levels down.
+fn tree_indent(depth: usize) -> Pixels {
+    px(8. + 14. * depth as f32)
+}
+
+/// How wide `label` draws in `font` at `size`, from the byte `style` starts
+/// at in that style's weight and slant, as a tree row draws it. A
+/// multi-line label is measured as one line, which is never too narrow.
+fn label_width(
+    label: SharedString,
+    style: Option<(usize, TermStyle)>,
+    font: &Font,
+    size: Pixels,
+    window: &Window,
+) -> Pixels {
+    // Same length in bytes, so `style`'s offset still lines up.
+    let label: SharedString = if label.contains('\n') {
+        label.replace('\n', " ").into()
+    } else {
+        label
+    };
+    let run = |len, font| TextRun {
+        len,
+        font,
+        color: Hsla::default(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let from = style.map_or(label.len(), |(from, _)| from.min(label.len()));
+    let mut runs = Vec::with_capacity(2);
+    if from > 0 {
+        runs.push(run(from, font.clone()));
+    }
+    if let Some((_, style)) = style
+        && from < label.len()
+    {
+        let mut styled = font.clone();
+        if style.font_style.bold {
+            styled.weight = FontWeight::BOLD;
+        }
+        if style.font_style.italic {
+            styled.style = FontStyle::Italic;
+        }
+        runs.push(run(label.len() - from, styled));
+    }
+    window
+        .text_system()
+        .shape_line(label, size, &runs, None)
+        .width
 }
 
 /// Hooks the user started that haven't finished, for the busy popup.
@@ -163,65 +325,140 @@ struct PaintKey {
 }
 
 /// A preview's text with its colors, kept until the text or theme changes.
+/// Clones share the text, its colors and its line breaks.
 #[derive(Clone)]
 struct PaintedText {
     key: PaintKey,
     text: SharedString,
     highlights: Rc<[(Range<usize>, HighlightStyle)]>,
-    /// `1` to the number of lines, one a line, for `--line-numbers`; `None`
-    /// without it.
-    gutter: Option<SharedString>,
+    /// Where each line is in `text`. A preview draws only the lines in view.
+    lines: Rc<[Range<usize>]>,
+    /// The line that takes the most columns, which sets how far numbered
+    /// lines scroll sideways.
+    widest: usize,
+    /// The text is a Markdown file's, which shows rendered.
+    markdown: bool,
 }
 
 impl PaintedText {
-    /// `text` drawn plain, with a gutter when `numbered`.
-    fn plain(key: PaintKey, text: String, numbered: bool) -> Self {
+    /// `text` drawn plain.
+    fn plain(key: PaintKey, text: String) -> Self {
+        let lines = line_ranges(&text);
+        let widest = lines
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, line)| text[(*line).clone()].width())
+            .map_or(0, |(ix, _)| ix);
         Self {
             key,
-            gutter: numbered.then(|| line_numbers(&text)),
             text: text.into(),
             highlights: Rc::new([]),
+            lines,
+            widest,
+            markdown: false,
         }
     }
 
     /// Text that came with its colors (ANSI escapes).
-    fn colored(key: PaintKey, painted: Painted, numbered: bool, theme: &Theme) -> Self {
+    fn colored(key: PaintKey, painted: Painted, theme: &Theme) -> Self {
         let (text, spans) = painted.into_parts();
-        let mut colored = Self::plain(key, text, numbered);
+        let mut colored = Self::plain(key, text);
         colored.paint(None, &spans, theme);
         colored
     }
 
     /// Take colors that arrived for this text: `spans` over `text`, or over
-    /// the text already shown when `text` is `None`. The gutter is rebuilt
-    /// only when the colored text differs from what is shown.
+    /// the text already shown when `text` is `None`. The lines are found
+    /// again only when the colored text differs from what is shown.
     fn paint(&mut self, text: Option<String>, spans: &Spans, theme: &Theme) {
         if let Some(text) = text
             && self.text.as_ref() != text.as_str()
         {
-            *self = Self::plain(self.key, text, self.gutter.is_some());
+            *self = Self::plain(self.key, text);
         }
         self.highlights = style::highlights(spans, theme).into();
     }
 
-    fn styled(&self) -> StyledText {
-        StyledText::new(self.text.clone()).with_highlights(self.highlights.iter().cloned())
+    /// How many lines there are: at least one.
+    fn line_count(&self) -> usize {
+        self.lines.len()
+    }
+
+    /// Line `ix` with its colors. An empty line is drawn as a space, so it
+    /// is as tall as the others.
+    fn line(&self, ix: usize) -> StyledText {
+        let Some(line) = self.lines.get(ix).filter(|line| !line.is_empty()) else {
+            return StyledText::new(" ");
+        };
+        StyledText::new(SharedString::from(&self.text[line.clone()]))
+            .with_highlights(self.line_runs(line))
+    }
+
+    /// The colored runs on `line`, measured from its start.
+    fn line_runs<'a>(
+        &'a self,
+        line: &'a Range<usize>,
+    ) -> impl Iterator<Item = (Range<usize>, HighlightStyle)> + 'a {
+        // The runs are in order and don't overlap, so the line's start at
+        // the first run that ends past the line's start.
+        let first = self
+            .highlights
+            .partition_point(|(run, _)| run.end <= line.start);
+        self.highlights[first..]
+            .iter()
+            .take_while(|(run, _)| run.start < line.end)
+            .map(|(run, style)| {
+                let from = run.start.max(line.start) - line.start;
+                (from..run.end.min(line.end) - line.start, *style)
+            })
     }
 }
 
-/// The numbers of `text`'s lines, one a line, as a gutter beside it.
-fn line_numbers(text: &str) -> SharedString {
-    use std::fmt::Write as _;
-    let lines = text.lines().count().max(1);
-    // Each number takes its digits and a newline.
-    let mut gutter = String::with_capacity(lines * (lines.ilog10() as usize + 2));
-    for n in 1..=lines {
-        if n > 1 {
-            gutter.push('\n');
-        }
-        let _ = write!(gutter, "{n}");
+/// Where each line of `text` is, without its `\n` or `\r\n`. A last line
+/// break doesn't start one more line, and empty text is one empty line.
+fn line_ranges(text: &str) -> Rc<[Range<usize>]> {
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    let mut at = 0;
+    body.split('\n')
+        .map(|line| {
+            let shown = line.strip_suffix('\r').unwrap_or(line);
+            let range = at..at + shown.len();
+            at += line.len() + 1;
+            range
+        })
+        .collect()
+}
+
+/// A preview's GPUI state. It draws only the lines in view, so a long file
+/// lays out no faster than a short one.
+struct PreviewControl {
+    /// Scrolls numbered lines, which don't wrap and so are one height.
+    numbered: UniformListScrollHandle,
+    /// Scrolls wrapped lines, measuring each as it comes into view.
+    wrapped: LinesState,
+    /// A Markdown file's page, made the first time one shows.
+    markdown: Option<Entity<TextViewState>>,
+}
+
+impl PreviewControl {
+    /// Start over at the top of `lines` new lines.
+    fn restart(&self, lines: usize) {
+        ScrollbarHandle::set_offset(&self.numbered, gpui::Point::default());
+        self.wrapped.reset(lines);
     }
-    gutter.into()
+}
+
+/// A sideways scrollbar over its parent's bottom edge, shown whenever there
+/// is more to see sideways: a mouse wheel only scrolls up and down, so the
+/// bar is how a mouse reaches the rest.
+#[track_caller]
+fn sideways_bar<H: ScrollbarHandle + Clone>(handle: &H) -> impl IntoElement {
+    div().absolute().inset_0().child(
+        Scrollbar::new(handle)
+            .axis(ScrollbarAxis::Horizontal)
+            .mode(ScrollbarMode::Always)
+            .viewport_from_layout(),
+    )
 }
 
 pub struct GuiWindow {
@@ -250,6 +487,13 @@ pub struct GuiWindow {
     hooks_running: HookCount,
     busy: bool,
     busy_timer: Option<Task<()>>,
+    /// The settings button shows in the status bar.
+    settings_button: bool,
+    /// The settings stopped `--refresh` from running the hook.
+    refresh_paused: bool,
+    /// The settings' text and monospace font pickers, made the first time
+    /// the settings open.
+    font_pickers: Option<(FontPicker, FontPicker)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -263,6 +507,7 @@ impl GuiWindow {
         } = launch;
         let start = session.start();
         let focus = cx.focus_handle();
+        let settings_button = settings.settings_button;
         let mut this = Self {
             session,
             settings,
@@ -278,6 +523,9 @@ impl GuiWindow {
             hooks_running: HookCount::default(),
             busy: false,
             busy_timer: None,
+            settings_button,
+            refresh_paused: false,
+            font_pickers: None,
             _subscriptions: Vec::new(),
         };
         this.chords = this.parse_chords(cx);
@@ -297,7 +545,9 @@ impl GuiWindow {
                 loop {
                     cx.background_executor().timer(refresh).await;
                     let alive = this.update_in(cx, |this, window, cx| {
-                        this.dispatch(Event::Refresh, window, cx);
+                        if !this.refresh_paused {
+                            this.dispatch(Event::Refresh, window, cx);
+                        }
                         !this.done
                     });
                     if !matches!(alive, Ok(true)) {
@@ -315,8 +565,13 @@ impl GuiWindow {
                     .await;
                 // `render_to_image` paints the last frame GPUI drew. A window
                 // that isn't in front may not have drawn since it opened, so
-                // draw one from the current state first. This runs outside
-                // the view's own update, because drawing renders the view.
+                // draw from the current state first. A frame can leave work
+                // for after it (a table fitting its columns to the width it
+                // was laid out at, split panels settling), so draw once, let
+                // that work run between the updates, and draw again. This
+                // runs outside the view's own update, because drawing renders
+                // the view.
+                let _ = cx.update(|window, cx| window.draw(cx).clear(cx));
                 let image = cx.update(|window, cx| {
                     window.draw(cx).clear(cx);
                     window.render_to_image()
@@ -412,6 +667,7 @@ impl GuiWindow {
                     window.push_notification(note, cx);
                 }
                 Effect::Title(title) => window.set_window_title(&title),
+                Effect::Theme(choice) => self.set_theme(choice, window, cx),
                 Effect::Close => self.finish(window, cx),
             }
         }
@@ -516,20 +772,147 @@ impl GuiWindow {
             self.dispatch(Event::Key(chord), window, cx);
             return;
         }
-        // Close the window with the platform shortcut unless a bind took it.
-        let m = &event.keystroke.modifiers;
-        let close = event.keystroke.key == "w"
-            && !m.shift
-            && !m.alt
-            && if cfg!(target_os = "macos") {
-                m.platform && !m.control
-            } else {
-                m.control && !m.platform
-            };
-        if close {
+        // The platform's shortcuts to close the window and open its
+        // settings, unless a bind took them.
+        if platform_chord(&event.keystroke, "w") {
             cx.stop_propagation();
             self.dispatch(Event::Close, window, cx);
+        } else if platform_chord(&event.keystroke, ",") {
+            cx.stop_propagation();
+            self.open_settings(window, cx);
         }
+    }
+
+    // -----------------------------------------------------------------
+    // Settings
+    // -----------------------------------------------------------------
+
+    /// Draw the window in `choice`'s theme. The theme is the app's, so
+    /// other open windows take it too.
+    fn set_theme(&mut self, choice: ThemeChoice, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.theme = choice;
+        super::apply_theme(&self.settings, cx);
+        window.refresh();
+    }
+
+    /// Draw `role`'s text in `font`, or in the theme's own with `None`.
+    fn set_font(
+        &mut self,
+        role: FontRole,
+        font: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match role {
+            FontRole::Text => self.settings.font = font,
+            FontRole::Mono => self.settings.mono_font = font,
+        }
+        super::apply_theme(&self.settings, cx);
+        if role == FontRole::Mono {
+            self.remeasure_previews();
+        }
+        window.refresh();
+    }
+
+    /// Have previews measure their wrapped lines again, in a new font.
+    fn remeasure_previews(&self) {
+        for slot in self.controls.values() {
+            if let Control::Preview(control) = &slot.control {
+                control.wrapped.remeasure();
+            }
+        }
+    }
+
+    /// Save a pick from the settings for later windows. The file is a few
+    /// lines, so it is written here, which keeps picks in the order they
+    /// were made; a failure shows as an error toast.
+    fn remember(&self, pick: Pick, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = &self.settings.saved else {
+            return;
+        };
+        if let Err(err) = SavedSettings::remember(path, pick) {
+            window.push_notification(Notification::error(err.to_string()), cx);
+        }
+    }
+
+    /// The settings' font pickers, made the first time: every installed
+    /// font, sorted, after [`DEFAULT_FONT`], with the window's own picked.
+    fn font_pickers(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (FontPicker, FontPicker) {
+        if let Some(pickers) = &self.font_pickers {
+            return pickers.clone();
+        }
+        let mut names: Vec<String> = cx
+            .text_system()
+            .all_font_names()
+            .into_iter()
+            // Names starting with a dot are the system's private fonts.
+            .filter(|name| !name.starts_with('.'))
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names.insert(0, DEFAULT_FONT.to_string());
+        let mut picker = |role: FontRole, current: Option<&str>| {
+            let selected = current
+                .and_then(|font| names.iter().position(|name| name == font))
+                .unwrap_or(0);
+            let items = SearchableVec::new(names.clone());
+            let state = cx.new(|cx| {
+                SelectState::new(items, Some(IndexPath::new(selected)), window, cx).searchable(true)
+            });
+            self._subscriptions.push(cx.subscribe_in(
+                &state,
+                window,
+                move |this, _, event: &SelectEvent<SearchableVec<String>>, window, cx| {
+                    let SelectEvent::Confirm(choice) = event;
+                    let font = choice.clone().filter(|name| name != DEFAULT_FONT);
+                    let pick = match role {
+                        FontRole::Text => Pick::Font(font.clone()),
+                        FontRole::Mono => Pick::MonoFont(font.clone()),
+                    };
+                    this.set_font(role, font, window, cx);
+                    this.remember(pick, window, cx);
+                },
+            ));
+            state
+        };
+        let text = picker(FontRole::Text, self.settings.font.as_deref());
+        let mono = picker(FontRole::Mono, self.settings.mono_font.as_deref());
+        self.font_pickers = Some((text.clone(), mono.clone()));
+        (text, mono)
+    }
+
+    /// Draw text `size` pixels high. Tables measure their columns again at
+    /// the new size.
+    fn set_font_size(&mut self, size: f32, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.font_size = size;
+        super::apply_theme(&self.settings, cx);
+        for slot in self.controls.values_mut() {
+            if matches!(slot.control, Control::Table(_)) {
+                slot.revision = u64::MAX;
+            }
+        }
+        self.remeasure_previews();
+        window.refresh();
+    }
+
+    /// Open the window's settings, unless a dialog is open already.
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        self.font_pickers(window, cx);
+        let view = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, _window, cx| match view.upgrade() {
+            Some(view) => dialog
+                .title("Settings")
+                .w(px(460.))
+                .child(settings_panel(&view, cx)),
+            None => dialog,
+        });
     }
 
     /// Chords from `gui bind` and menu items, parsed for matching.
@@ -758,6 +1141,15 @@ impl GuiWindow {
                                     this.dispatch(Event::Highlight(wid.clone(), s), window, cx);
                                     this.dispatch(Event::Submit(wid.clone()), window, cx);
                                 }
+                                // Only a drag or a double-click on a column
+                                // edge sends this.
+                                TableEvent::ColumnWidthsChanged(widths) => {
+                                    let widths: Vec<f32> =
+                                        widths.iter().map(|w| f32::from(*w)).collect();
+                                    state.update(cx, |t, _| {
+                                        t.delegate_mut().set_user_widths(&widths)
+                                    });
+                                }
                                 _ => {}
                             }
                         },
@@ -827,9 +1219,33 @@ impl GuiWindow {
                             }
                         },
                     ));
-                    Control::Tree(state, colors)
+                    // Opening or closing a folder changes which rows show.
+                    let wid = id.clone();
+                    self._subscriptions.push(cx.subscribe(
+                        &state,
+                        move |this, _, _: &TreeEvent, _| {
+                            if let Some(Slot {
+                                control: Control::Tree(tree),
+                                ..
+                            }) = this.controls.get(&wid)
+                            {
+                                tree.width.set(None);
+                            }
+                        },
+                    ));
+                    Control::Tree(TreeControl {
+                        state,
+                        colors,
+                        sideways: ScrollHandle::new(),
+                        width: Cell::new(None),
+                    })
                 }
                 Kind::Log { .. } => Control::Log(ScrollHandle::new()),
+                Kind::Preview { .. } => Control::Preview(PreviewControl {
+                    numbered: UniformListScrollHandle::new(),
+                    wrapped: LinesState::new(0, ListAlignment::Top, px(PREVIEW_OVERDRAW)),
+                    markdown: None,
+                }),
                 Kind::Markdown { .. } => {
                     Control::Markdown(cx.new(|cx| TextViewState::markdown("", cx)))
                 }
@@ -981,7 +1397,13 @@ impl GuiWindow {
                         cx.notify();
                     });
                 }
-                Control::Tree(state, colors) if rows_changed => {
+                Control::Tree(TreeControl {
+                    state,
+                    colors,
+                    width,
+                    ..
+                }) if rows_changed => {
+                    width.set(None);
                     let nodes = self.session.tree(&id);
                     if let TreeColors::Values(values) = colors {
                         let types = self.session.type_colors();
@@ -1258,8 +1680,8 @@ impl GuiWindow {
             }
             Kind::Preview { line_numbers, .. } => {
                 let pending = self.session.resolved(&id).is_some_and(|r| r.pending);
-                let painted = self.paint_preview(&id, *line_numbers, cx);
-                self.text_pane(&id, &painted, pending, &theme)
+                let painted = self.paint_preview(&id, cx);
+                self.text_pane(&id, &painted, *line_numbers, pending, &theme)
             }
             Kind::Log { .. } => {
                 let rows = self.session.rows(&id);
@@ -1432,9 +1854,15 @@ impl GuiWindow {
                         .when(pending, |d| d.child(muted_text("loading…", &theme)))
                         .child(
                             div()
+                                .relative()
                                 .flex_1()
                                 .min_h_0()
-                                .child(DataTable::new(state).stripe(true).bordered(true)),
+                                .child(DataTable::new(state).stripe(true).bordered(true).with_size(
+                                    ComponentSize::Size(px(style::table_row_height(
+                                        self.settings.font_size,
+                                    ))),
+                                ))
+                                .child(fit_columns(state.clone())),
                         )
                         .into_any_element()
                 }
@@ -1462,9 +1890,48 @@ impl GuiWindow {
                 _ => div().into_any_element(),
             },
             Kind::Tree(opts) => match self.controls.get(&id).map(|s| &s.control) {
-                Some(Control::Tree(state, colors)) => {
-                    let colors = colors.clone();
+                Some(Control::Tree(control)) => {
+                    let width =
+                        control.width(&theme.font_family, px(self.settings.font_size), window, cx);
+                    let state = &control.state;
+                    let rows = state.read(cx).scroll_handle().clone();
+                    let colors = control.colors.clone();
                     let backdrop = style::Backdrop::new(style::Surface::ListRow, &theme);
+                    // Room below the last row, so the sideways bar never
+                    // covers it.
+                    let mut list_style = StyleRefinement::default()
+                        .flex_grow_1()
+                        .size_full()
+                        .pb(Scrollbar::width());
+                    // A sideways swipe moves the rows sideways only, not also up
+                    // or down.
+                    list_style.restrict_scroll_to_axis = Some(true);
+                    let tree = TreeView::new(state)
+                        .item(move |ix, entry, entry_state, _window, cx| {
+                            let marker = match (entry.is_folder(), entry.is_expanded()) {
+                                (true, true) => TREE_OPEN,
+                                (true, false) => TREE_SHUT,
+                                (false, _) => TREE_LEAF,
+                            };
+                            let item = entry.item();
+                            let (from, label_style) = colors
+                                .of(&item.id)
+                                .map_or((0, None), |(at, s)| (at, Some(s)));
+                            ListItem::new(ix)
+                                .selected(entry_state.is_selected())
+                                .pl(tree_indent(entry.depth()))
+                                .child(h_flex().child(marker).child(style::styled_from(
+                                    item.label.to_string(),
+                                    from,
+                                    label_style,
+                                    cx.theme(),
+                                    &backdrop,
+                                )))
+                                .into_any_element()
+                        })
+                        .list_style(list_style)
+                        .relative()
+                        .size_full();
                     v_flex()
                         .size_full()
                         .gap_1()
@@ -1473,32 +1940,33 @@ impl GuiWindow {
                         })
                         .child(
                             div()
+                                .id(SharedString::from(format!("tree-{id}")))
                                 .flex_1()
                                 .min_h_0()
                                 .border_1()
                                 .border_color(theme.border)
                                 .rounded(theme.radius)
-                                .child(tree(state, move |ix, entry, selected, _window, cx| {
-                                    let marker = if entry.is_folder() {
-                                        if entry.is_expanded() { "▾ " } else { "▸ " }
-                                    } else {
-                                        "  "
-                                    };
-                                    let item = entry.item();
-                                    let (from, label_style) = colors
-                                        .of(&item.id)
-                                        .map_or((0, None), |(at, s)| (at, Some(s)));
-                                    ListItem::new(ix)
-                                        .selected(selected)
-                                        .pl(px(8. + 14. * entry.depth() as f32))
-                                        .child(h_flex().child(marker).child(style::styled_from(
-                                            item.label.to_string(),
-                                            from,
-                                            label_style,
-                                            cx.theme(),
-                                            &backdrop,
-                                        )))
-                                })),
+                                .child(
+                                    div()
+                                        .id("sideways")
+                                        .size_full()
+                                        .overflow_x_scroll()
+                                        .lock_scroll_axis()
+                                        .track_scroll(&control.sideways)
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .h_full()
+                                                .min_w_full()
+                                                .w(width)
+                                                .child(ScrollBounce::new("bounce", &rows, tree)),
+                                        ),
+                                )
+                                // Both bars sit on the frame, not in what scrolls
+                                // sideways, so the up-and-down one stays at the
+                                // right edge.
+                                .vertical_scrollbar(&rows)
+                                .child(sideways_bar(&control.sideways)),
                         )
                         .into_any_element()
                 }
@@ -1537,7 +2005,15 @@ impl GuiWindow {
         };
         let last = children.len().saturating_sub(1);
         for (i, child) in children.iter().enumerate() {
-            let el = self.render_widget(child, window, cx);
+            // A multi-line textbox fills its panel; elsewhere it is as tall
+            // as its rows, so a form doesn't stretch.
+            let el = match self.controls.get(&child.id).map(|s| &s.control) {
+                Some(Control::Textarea(state)) => Textarea::new(state)
+                    .disabled(child.disabled)
+                    .h_full()
+                    .into_any_element(),
+                _ => self.render_widget(child, window, cx),
+            };
             let mut panel = resizable_panel()
                 .size_range(px(60.)..px(f32::MAX))
                 .child(div().size_full().p_1().child(el));
@@ -1594,50 +2070,84 @@ impl GuiWindow {
             .into_any_element()
     }
 
-    /// A preview's scrolling pane. When the text has a gutter, line numbers
-    /// run down it on the left and lines don't wrap, so each number stays
-    /// level with its line.
+    /// Preview `id`'s frame: a Markdown file's page, or the lines in view,
+    /// numbered when `numbered`, and muted while `pending`.
     fn text_pane(
         &self,
         id: &str,
         painted: &PaintedText,
+        numbered: bool,
         pending: bool,
         theme: &gpui::component::Theme,
     ) -> AnyElement {
-        let waiting = pending && painted.text.is_empty();
-        let body = if waiting {
-            StyledText::new("loading…")
-        } else {
-            painted.styled()
-        };
-        let pane = div()
+        let frame = div()
             .id(SharedString::from(id.to_string()))
             .size_full()
             .border_1()
             .border_color(theme.border)
             .rounded(theme.radius)
-            .p_2()
-            .overflow_scroll()
-            .font_family(theme.mono_font_family.clone())
-            .text_size(theme.mono_font_size)
             .when(pending, |d| d.text_color(theme.muted_foreground));
-        let Some(gutter) = painted.gutter.clone().filter(|_| !waiting) else {
-            return pane.child(body).into_any_element();
+        let control = match self.controls.get(id).map(|s| &s.control) {
+            Some(Control::Preview(control)) if !(pending && painted.text.is_empty()) => control,
+            _ => return frame.p_2().child("loading…").into_any_element(),
         };
-        pane.child(
-            h_flex()
-                .items_start()
-                .gap_3()
+        if painted.markdown
+            && let Some(page) = &control.markdown
+        {
+            return frame
+                .p_2()
                 .child(
-                    div()
-                        .flex_none()
-                        .text_right()
-                        .text_color(theme.muted_foreground)
-                        .child(gutter),
+                    TextView::new(page)
+                        .selectable(true)
+                        .scrollable(true)
+                        .size_full(),
                 )
-                .child(div().flex_none().whitespace_nowrap().child(body)),
-        )
-        .into_any_element()
+                .into_any_element();
+        }
+        let frame = frame
+            .font_family(theme.mono_font_family.clone())
+            .text_size(theme.mono_font_size);
+        let lines = painted.clone();
+        if !numbered {
+            let rows = list(control.wrapped.clone(), move |ix, _, _| {
+                div().w_full().child(lines.line(ix)).into_any_element()
+            })
+            .p_2()
+            .size_full();
+            return frame
+                .child(rows)
+                .vertical_scrollbar(&control.wrapped)
+                .into_any_element();
+        }
+        let digits = painted.line_count().ilog10() as usize + 1;
+        let muted = theme.muted_foreground;
+        let rows = uniform_list("lines", painted.line_count(), move |range, _, _| {
+            range
+                .map(|ix| {
+                    h_flex()
+                        .gap_3()
+                        .whitespace_nowrap()
+                        .child(
+                            div()
+                                .text_color(muted)
+                                .child(SharedString::from(format!("{:>digits$}", ix + 1))),
+                        )
+                        .child(lines.line(ix))
+                })
+                .collect()
+        })
+        .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+        .with_width_from_item(Some(painted.widest))
+        .track_scroll(&control.numbered)
+        .p_2()
+        // Room below the last line, so the sideways bar never covers it.
+        .pb(Scrollbar::width())
+        .size_full();
+        frame
+            .child(rows)
+            .vertical_scrollbar(&control.numbered)
+            .child(sideways_bar(&control.numbered))
+            .into_any_element()
     }
 
     /// What preview `id` shows, colored. ANSI escapes in the text give its
@@ -1645,11 +2155,8 @@ impl GuiWindow {
     /// syntax off the UI thread, so a big file never holds up a frame;
     /// Nushell files go to the shell's `nu-highlight`, which bat's grammars
     /// lack and which knows the user's `color_config`. The text shows plain
-    /// until its colors arrive.
-    ///
-    /// `numbered`: the preview has `--line-numbers`, so the text gets a
-    /// gutter.
-    fn paint_preview(&mut self, id: &str, numbered: bool, cx: &mut Context<Self>) -> PaintedText {
+    /// until its colors arrive. A Markdown file shows rendered instead.
+    fn paint_preview(&mut self, id: &str, cx: &mut Context<Self>) -> PaintedText {
         let key = PaintKey {
             revision: self.session.revision(id),
             value_revision: self.session.value_revision(id),
@@ -1661,26 +2168,58 @@ impl GuiWindow {
             return painted.clone();
         }
         let text = self.session.text(id);
+        let file = self.session.preview_file(id);
         // Replacing or removing the coloring under way for the old text
         // drops it, and the shell then skips its `nu-highlight` request.
-        let painted = match ansi::parse(&text) {
-            Some(colored) => {
-                self.painting.remove(id);
-                PaintedText::colored(key, colored, numbered, cx.theme())
+        let painted = if file.as_deref().is_some_and(text::is_markdown) {
+            self.painting.remove(id);
+            self.show_markdown(id, &text, cx);
+            PaintedText {
+                markdown: true,
+                ..PaintedText::plain(key, text)
             }
-            None => {
-                let plain = PaintedText::plain(key, text, numbered);
-                match self.session.preview_file(id) {
-                    Some(path) => self.highlight_file(id, key, plain.text.clone(), &path, cx),
-                    None => {
-                        self.painting.remove(id);
-                    }
+        } else if let Some(colored) = ansi::parse(&text) {
+            self.painting.remove(id);
+            PaintedText::colored(key, colored, cx.theme())
+        } else {
+            let plain = PaintedText::plain(key, text);
+            match file {
+                Some(path) => self.highlight_file(id, key, plain.text.clone(), &path, cx),
+                None => {
+                    self.painting.remove(id);
                 }
-                plain
             }
+            plain
         };
+        let same_text = self
+            .painted
+            .get(id)
+            .is_some_and(|old| old.text == painted.text);
+        if !same_text
+            && let Some(Control::Preview(control)) = self.controls.get(id).map(|s| &s.control)
+        {
+            control.restart(painted.line_count());
+        }
         self.painted.insert(id.to_string(), painted.clone());
         painted
+    }
+
+    /// Show `text` as preview `id`'s Markdown page.
+    fn show_markdown(&mut self, id: &str, text: &str, cx: &mut Context<Self>) {
+        let Some(Slot {
+            control: Control::Preview(control),
+            ..
+        }) = self.controls.get_mut(id)
+        else {
+            return;
+        };
+        match &control.markdown {
+            Some(page) => page.update(cx, |page, cx| page.set_text(text, cx)),
+            None => {
+                let text = text.to_string();
+                control.markdown = Some(cx.new(|cx| TextViewState::markdown(&text, cx)));
+            }
+        }
     }
 
     /// Color `text`, the start of the file at `path`, in the background,
@@ -1729,7 +2268,16 @@ impl GuiWindow {
                 if let Some(painted) = this.painted.get_mut(&wid)
                     && painted.key == key
                 {
+                    let shown = painted.text.clone();
                     painted.paint(text, &spans, cx.theme());
+                    // `nu-highlight` sends back its own copy of the text,
+                    // which may break into other lines.
+                    if painted.text != shown
+                        && let Some(Control::Preview(control)) =
+                            this.controls.get(&wid).map(|s| &s.control)
+                    {
+                        control.restart(painted.line_count());
+                    }
                     cx.notify();
                 }
             });
@@ -1940,6 +2488,8 @@ impl GuiWindow {
         Some(bar.into_any_element())
     }
 
+    /// The status bar: `--status` labels, and the settings button at the
+    /// right unless it is hidden.
     fn render_status_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let texts: Vec<String> = self
             .session
@@ -1949,7 +2499,7 @@ impl GuiWindow {
             .filter(|w| matches!(&w.kind, Kind::Label(o) if o.placement == LabelPlacement::Status))
             .map(|w| self.session.text(&w.id))
             .collect();
-        if texts.is_empty() {
+        if texts.is_empty() && !self.settings_button {
             return None;
         }
         let theme = cx.theme().clone();
@@ -1964,11 +2514,24 @@ impl GuiWindow {
                 .bg(theme.secondary)
                 .text_size(px(self.settings.font_size * 0.85))
                 .text_color(theme.muted_foreground)
+                .items_center()
                 .children(
                     texts
                         .into_iter()
                         .map(|t| div().child(style::ansi_text(t, &theme))),
                 )
+                .when(self.settings_button, |bar| {
+                    bar.child(div().flex_1()).child(
+                        Button::new("gui-settings")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Settings)
+                            .tooltip(format!("Settings ({SETTINGS_KEYS})"))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.open_settings(window, cx)),
+                            ),
+                    )
+                })
                 .into_any_element(),
         )
     }
@@ -2047,6 +2610,195 @@ fn muted_text(text: &str, theme: &gpui::component::Theme) -> AnyElement {
         .into_any_element()
 }
 
+/// Whether `keystroke` is `key` with the platform's command modifier alone:
+/// Cmd on macOS, Ctrl elsewhere.
+fn platform_chord(keystroke: &Keystroke, key: &str) -> bool {
+    let m = &keystroke.modifiers;
+    keystroke.key == key
+        && !m.shift
+        && !m.alt
+        && if cfg!(target_os = "macos") {
+            m.platform && !m.control
+        } else {
+            m.control && !m.platform
+        }
+}
+
+/// What the settings dialog shows for `view`: its theme, font size,
+/// `--refresh` and settings button, each changed as it is clicked.
+fn settings_panel(view: &Entity<GuiWindow>, cx: &App) -> AnyElement {
+    let this = view.read(cx);
+    let theme = cx.theme();
+    let size = this.settings.font_size;
+    let weak = view.downgrade();
+    // A switch's flip, run on the window.
+    let on = |run: fn(&mut GuiWindow, &mut Window, &mut Context<GuiWindow>)| {
+        let weak = weak.clone();
+        move |_: &bool, window: &mut Window, cx: &mut App| {
+            let _ = weak.update(cx, |this, cx| run(this, window, cx));
+        }
+    };
+    let row = |label: SharedString, control: AnyElement| {
+        h_flex()
+            .w_full()
+            .justify_between()
+            .gap_4()
+            .child(label)
+            .child(control)
+    };
+    let themes = [ThemeChoice::Light, ThemeChoice::Dark, ThemeChoice::System];
+    let theme_picker = RadioGroup::horizontal("gui-settings-theme")
+        .children(["Light", "Dark", "System"])
+        .selected_index(themes.iter().position(|t| *t == this.settings.theme))
+        .on_click({
+            let weak = weak.clone();
+            move |ix: &usize, window, cx| {
+                if let Some(choice) = themes.get(*ix).copied() {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.set_theme(choice, window, cx);
+                        this.remember(Pick::Theme(choice), window, cx);
+                    });
+                }
+            }
+        });
+    let step = |id: &'static str, icon: IconName, by: f32| {
+        let next = font_step(size, by);
+        Button::new(id)
+            .icon(icon)
+            .small()
+            .disabled(next.is_none())
+            .on_click({
+                let weak = weak.clone();
+                move |_, window, cx| {
+                    if let Some(next) = next {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.set_font_size(next, window, cx);
+                            this.remember(Pick::FontSize(next), window, cx);
+                        });
+                    }
+                }
+            })
+    };
+    let font = h_flex()
+        .gap_2()
+        .items_center()
+        .child(step("gui-settings-smaller", IconName::Minus, -1.0))
+        .child(
+            div()
+                .min_w(px(48.))
+                .text_center()
+                .child(format!("{size} px")),
+        )
+        .child(step("gui-settings-bigger", IconName::Plus, 1.0));
+    let refresh = this.settings.refresh.map(|every| {
+        let label = format!("Refresh every {}", duration_text(every));
+        let switch = Switch::new("gui-settings-refresh")
+            .checked(!this.refresh_paused)
+            .on_click(on(|this, window, cx| {
+                this.refresh_paused = !this.refresh_paused;
+                cx.notify();
+                window.refresh();
+            }));
+        row(label.into(), switch.into_any_element())
+    });
+    let button = Switch::new("gui-settings-button")
+        .checked(this.settings_button)
+        .on_click(on(|this, window, cx| {
+            this.settings_button = !this.settings_button;
+            this.remember(Pick::SettingsButton(this.settings_button), window, cx);
+            cx.notify();
+            window.refresh();
+        }));
+    let fonts = this.font_pickers.clone().map(|(text, mono)| {
+        // A fixed box at the right of the row, like the other controls.
+        let picker = |state: &FontPicker| {
+            div()
+                .flex_none()
+                .w(px(240.))
+                .child(Select::new(state))
+                .into_any_element()
+        };
+        [
+            row("Font".into(), picker(&text)),
+            row("Code font".into(), picker(&mono)),
+        ]
+    });
+    let note = if this.settings.saved.is_some() {
+        format!(
+            "Saved for new windows too, all but the refresh switch. {SETTINGS_KEYS} opens the \
+             settings with the button hidden."
+        )
+    } else {
+        format!(
+            "These last until the window closes. {SETTINGS_KEYS} opens the settings with the \
+             button hidden."
+        )
+    };
+    v_flex()
+        .gap_4()
+        .child(row("Theme".into(), theme_picker.into_any_element()))
+        .child(row("Font size".into(), font.into_any_element()))
+        .children(fonts.into_iter().flatten())
+        .children(refresh)
+        .child(row("Settings button".into(), button.into_any_element()))
+        .child(
+            div()
+                .text_size(px(size * 0.85))
+                .text_color(theme.muted_foreground)
+                .child(note),
+        )
+        .into_any_element()
+}
+
+/// The font size the settings step to from `size`, `by` pixels up or down,
+/// kept in [`SETTINGS_FONT_SIZES`]. A size outside it, from the config or
+/// `--font-size`, steps back into it.
+///
+/// # Returns
+///
+/// The next size, or `None` when the size can't go further that way.
+fn font_step(size: f32, by: f32) -> Option<f32> {
+    let (min, max) = (*SETTINGS_FONT_SIZES.start(), *SETTINGS_FONT_SIZES.end());
+    let next = (size + by).clamp(min, max);
+    let onward = if by < 0.0 { next < size } else { next > size };
+    onward.then_some(next)
+}
+
+/// A `--refresh` interval as the settings show it: `2s`, `500ms`.
+fn duration_text(every: Duration) -> String {
+    if every.subsec_millis() == 0 {
+        format!("{}s", every.as_secs())
+    } else {
+        format!("{}ms", every.as_millis())
+    }
+}
+
+/// An empty layer over a table that measures it as it is laid out, and
+/// spreads the columns across its width when that changed. The table
+/// takes the new widths after the frame, so measuring never waits on
+/// itself.
+fn fit_columns(state: Entity<TableState<RowsDelegate>>) -> impl IntoElement {
+    canvas(
+        move |bounds, window, cx| {
+            let width = f32::from(bounds.size.width);
+            if (state.read(cx).delegate().room() - width).abs() < 1.0 {
+                return;
+            }
+            window.defer(cx, move |_, cx| {
+                state.update(cx, |table, cx| {
+                    if table.delegate_mut().fit_to(width) {
+                        table.refresh(cx);
+                        cx.notify();
+                    }
+                });
+            });
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .size_full()
+}
+
 /// Set a width (`horizontal`) or height from a [`Size`].
 fn apply_size(d: gpui::Div, size: Size, horizontal_main: bool, _window: &Window) -> gpui::Div {
     let horizontal = !horizontal_main;
@@ -2105,8 +2857,60 @@ fn build_menu(
 mod tests {
     use gpui::component::Theme;
 
-    use super::{HookCount, PaintKey, PaintedText, line_numbers};
+    use std::time::Duration;
+
+    use gpui::Keystroke;
+
+    use std::cell::Cell;
+
+    use gpui::component::scroll::Scrollbar;
+    use gpui::component::tree::{TreeItem, TreeState};
+    use gpui::{AppContext as _, Pixels, ScrollHandle, SharedString, TestAppContext, px};
+
+    use super::{
+        HookCount, PaintKey, PaintedText, TREE_LEAF, TREE_OPEN, TREE_ROW_END, TREE_SHUT,
+        TreeColors, TreeControl, duration_text, font_step, label_width, line_ranges,
+        platform_chord, tree_indent,
+    };
     use crate::model::paint::{Color, Style};
+
+    #[test]
+    fn the_settings_shortcut_is_the_platforms_command_comma() {
+        let key = |text: &'static str| {
+            Keystroke::parse(text)
+                .map_err(|err| err.to_string())
+                .expect("a keystroke")
+        };
+        let (own, shifted, other) = if cfg!(target_os = "macos") {
+            ("cmd-,", "shift-cmd-,", "ctrl-,")
+        } else {
+            ("ctrl-,", "shift-ctrl-,", "cmd-,")
+        };
+        assert!(platform_chord(&key(own), ","));
+        assert!(!platform_chord(&key(other), ","));
+        assert!(!platform_chord(&key(shifted), ","));
+        assert!(!platform_chord(&key(own), "w"));
+    }
+
+    #[test]
+    fn font_sizes_step_within_the_range() {
+        assert_eq!(font_step(15.0, 1.0), Some(16.0));
+        assert_eq!(font_step(15.0, -1.0), Some(14.0));
+        assert_eq!(font_step(32.0, 1.0), None, "the largest");
+        assert_eq!(font_step(8.0, -1.0), None, "the smallest");
+        // Sizes the config allows outside the range step back into it.
+        assert_eq!(font_step(40.0, -1.0), Some(32.0));
+        assert_eq!(font_step(40.0, 1.0), None);
+        assert_eq!(font_step(6.0, 1.0), Some(8.0));
+        assert_eq!(font_step(6.0, -1.0), None);
+    }
+
+    #[test]
+    fn refresh_intervals_read_as_written() {
+        assert_eq!(duration_text(Duration::from_secs(2)), "2s");
+        assert_eq!(duration_text(Duration::from_millis(500)), "500ms");
+        assert_eq!(duration_text(Duration::from_millis(1500)), "1500ms");
+    }
 
     #[test]
     fn a_hook_a_finishing_one_starts_keeps_the_window_busy() {
@@ -2120,40 +2924,174 @@ mod tests {
         assert!(hooks.finish(), "an extra finish stays at none");
     }
 
-    #[test]
-    fn a_gutter_is_built_for_line_numbers_only_and_kept_for_colors() {
-        let key = PaintKey {
+    fn key() -> PaintKey {
+        PaintKey {
             revision: 1,
             value_revision: 0,
             dark: false,
-        };
-        assert!(
-            PaintedText::plain(key, "a\nb".into(), false)
-                .gutter
-                .is_none()
-        );
+        }
+    }
 
+    #[test]
+    fn lines_are_found_without_their_breaks() {
+        // As (start, end) pairs: clippy reads `[0..0]` as a mistyped range.
+        let ranges = |text: &str| {
+            line_ranges(text)
+                .iter()
+                .map(|line| (line.start, line.end))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ranges("a\nbc\n"),
+            [(0, 1), (2, 4)],
+            "a last break adds no line"
+        );
+        assert_eq!(ranges("a\r\n\nb"), [(0, 1), (3, 3), (4, 5)]);
+        assert_eq!(ranges(""), [(0, 0)], "empty text is one empty line");
+    }
+
+    #[test]
+    fn each_line_takes_its_own_part_of_the_colors() {
         let theme = Theme::default();
         let red = Style {
             foreground: Some(Color::Red),
             ..Style::default()
         };
-        let mut painted = PaintedText::plain(key, "a\nb".into(), true);
-        painted.paint(None, &vec![(0..1, red)], &theme);
-        assert_eq!(painted.highlights.len(), 1);
-        assert_eq!(painted.gutter.as_deref(), Some("1\n2"));
+        let mut painted = PaintedText::plain(key(), "ab\ncd\n\nef".into());
+        // One run across the first break, one on the last line.
+        painted.paint(None, &vec![(1..4, red), (8..9, red)], &theme);
+        let runs = |ix: usize| {
+            painted
+                .line_runs(&painted.lines[ix])
+                .map(|(run, _)| (run.start, run.end))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(painted.line_count(), 4);
+        assert_eq!(runs(0), [(1, 2)], "the run's part before the break");
+        assert_eq!(runs(1), [(0, 1)], "and its part after");
+        assert!(runs(2).is_empty());
+        assert_eq!(runs(3), [(1, 2)]);
+    }
 
+    #[test]
+    fn colors_for_other_text_find_its_lines_again() {
+        let theme = Theme::default();
+        let mut painted = PaintedText::plain(key(), "a\nb".into());
+        assert_eq!(painted.line_count(), 2);
         painted.paint(Some("a\nb\nc".into()), &Vec::new(), &theme);
         assert_eq!(painted.text.as_ref(), "a\nb\nc");
-        assert_eq!(painted.gutter.as_deref(), Some("1\n2\n3"));
+        assert_eq!(painted.line_count(), 3);
         assert!(painted.highlights.is_empty());
     }
 
     #[test]
-    fn the_gutter_numbers_every_line() {
-        assert_eq!(line_numbers("a\nb\nc\n").as_ref(), "1\n2\n3");
-        assert_eq!(line_numbers("").as_ref(), "1");
-        let tall = "x\n".repeat(120);
-        assert!(line_numbers(&tall).ends_with("\n120"));
+    fn the_widest_line_counts_columns_not_bytes() {
+        // Four bytes but two columns, then three columns.
+        assert_eq!(
+            PaintedText::plain(key(), "\u{e9}\u{e9}\nabc".into()).widest,
+            1
+        );
+        // Two wide characters take four columns.
+        assert_eq!(
+            PaintedText::plain(key(), "\u{4e2d}\u{6587}\nabc".into()).widest,
+            0
+        );
+    }
+
+    /// Whether two widths agree to well under a pixel: the test text system
+    /// adds up advances, which can round differently than a product.
+    fn same_width(a: Pixels, b: Pixels) -> bool {
+        (f32::from(a) - f32::from(b)).abs() < 0.01
+    }
+
+    #[gpui::test]
+    fn a_label_measures_as_one_line_whatever_its_style(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, _| {
+            let font = gpui::font("Any");
+            let width =
+                |label: &str, style| label_width(label.into(), style, &font, px(10.), window);
+            let three = width("abc", None);
+            assert!(f32::from(three) > 0.);
+            assert!(
+                same_width(width("a\nc", None), three),
+                "a newline measures as a space"
+            );
+            let bold = Style {
+                font_style: lscolors::FontStyle {
+                    bold: true,
+                    ..lscolors::FontStyle::default()
+                },
+                ..Style::default()
+            };
+            assert!(same_width(width("abc", Some((1, bold))), three));
+            assert!(
+                same_width(width("abc", Some((9, bold))), three),
+                "a style starting past the end leaves it plain"
+            );
+            assert_eq!(width("", Some((0, bold))), Pixels::ZERO);
+        });
+    }
+
+    #[gpui::test]
+    fn tree_rows_are_as_wide_as_the_widest_open_one(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, cx| {
+            let family = SharedString::from("Any");
+            let font = gpui::font(family.clone());
+            let width = |label: &str, size| label_width(label.into(), None, &font, size, window);
+            let size = px(10.);
+            let items = |open| {
+                vec![
+                    TreeItem::new("a", "short")
+                        .expanded(open)
+                        .child(TreeItem::new("a.b", "a much longer label")),
+                ]
+            };
+            let state = cx.new(|cx| TreeState::new(cx).items(items(false)));
+            let tree = TreeControl {
+                state: state.clone(),
+                colors: TreeColors::Plain,
+                sideways: ScrollHandle::new(),
+                width: Cell::new(None),
+            };
+            let room = |size| {
+                [TREE_OPEN, TREE_SHUT, TREE_LEAF]
+                    .into_iter()
+                    .map(|m| width(m, size))
+                    .max()
+                    .unwrap_or_default()
+                    + px(TREE_ROW_END)
+                    + Scrollbar::width()
+            };
+
+            let shut = tree.width(&family, size, window, cx);
+            assert!(
+                same_width(shut, tree_indent(0) + width("short", size) + room(size)),
+                "a closed folder's rows don't count"
+            );
+
+            state.update(cx, |state, cx| state.set_items(items(true), cx));
+            assert_eq!(
+                tree.width(&family, size, window, cx),
+                shut,
+                "kept until the rows are said to change"
+            );
+            tree.width.set(None);
+            let open = tree.width(&family, size, window, cx);
+            assert!(same_width(
+                open,
+                tree_indent(1) + width("a much longer label", size) + room(size)
+            ));
+
+            let bigger = px(20.);
+            assert!(
+                same_width(
+                    tree.width(&family, bigger, window, cx),
+                    tree_indent(1) + width("a much longer label", bigger) + room(bigger)
+                ),
+                "a new font size measures again"
+            );
+        });
     }
 }
