@@ -1,0 +1,217 @@
+//! Turning values into display text, and the default preview.
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use nu_protocol::{Config, Record, Span, Value};
+
+/// One-line text for a value: strings as-is, nested values abbreviated
+/// (`[list 3 items]`), everything else as `to text` would print it.
+pub fn cell_text(value: &Value, config: &Config) -> String {
+    match value {
+        Value::String { val, .. } => val.clone(),
+        Value::Nothing { .. } => String::new(),
+        Value::Record { .. } | Value::List { .. } => value.to_abbreviated_string(config),
+        other => other.to_expanded_string(", ", config),
+    }
+}
+
+/// Multi-line text for a value: strings as-is, records as `key: value`
+/// lines, lists one item per line, everything else as one line.
+pub fn block_text(value: &Value, config: &Config) -> String {
+    match value {
+        Value::String { val, .. } => val.clone(),
+        Value::Record { val, .. } => val
+            .iter()
+            .map(|(k, v)| format!("{k}: {}", cell_text(v, config)))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Value::List { vals, .. } => vals
+            .iter()
+            .map(|v| cell_text(v, config))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        other => cell_text(other, config),
+    }
+}
+
+/// Rows of a value as a table shows them: a list as-is, a lone record
+/// transposed into `{column, value}` rows, anything else as one row.
+pub fn rows_of(value: &Value) -> Vec<Value> {
+    match value {
+        Value::List { vals, .. } => vals.to_vec(),
+        Value::Nothing { .. } => Vec::new(),
+        Value::Record { val, .. } => val
+            .iter()
+            .map(|(k, v)| {
+                let mut row = Record::new();
+                row.push("column", Value::string(k.clone(), Span::unknown()));
+                row.push("value", v.clone());
+                Value::record(row, Span::unknown())
+            })
+            .collect(),
+        other => vec![other.clone()],
+    }
+}
+
+/// Column names of a list of rows: every record key in first-seen order,
+/// or `value` when no row is a record.
+pub fn columns_of(rows: &[Value]) -> Vec<String> {
+    let mut cols: Vec<String> = Vec::new();
+    for row in rows {
+        if let Value::Record { val, .. } = row {
+            for k in val.columns() {
+                if !cols.iter().any(|c| c == k) {
+                    cols.push(k.clone());
+                }
+            }
+        }
+    }
+    if cols.is_empty() && !rows.is_empty() {
+        cols.push("value".into());
+    }
+    cols
+}
+
+/// The cell of `row` in `column`; a non-record row is its own `value` cell.
+pub fn cell<'a>(row: &'a Value, column: &str) -> Option<&'a Value> {
+    match row {
+        Value::Record { val, .. } => val.get(column),
+        other if column == "value" => Some(other),
+        _ => None,
+    }
+}
+
+/// The text an item of a select, radio or list shows: its `--display`
+/// column, or the item itself.
+pub fn item_text(item: &Value, display: Option<&str>, config: &Config) -> String {
+    match (display, item) {
+        (Some(col), Value::Record { val, .. }) => val
+            .get(col)
+            .map(|v| cell_text(v, config))
+            .unwrap_or_default(),
+        (None, Value::Record { val, .. }) => val
+            .values()
+            .next()
+            .map(|v| cell_text(v, config))
+            .unwrap_or_default(),
+        _ => cell_text(item, config),
+    }
+}
+
+/// The file a row names: a string, or a record's `name` or `path` column.
+pub fn path_of(row: &Value) -> Option<String> {
+    match row {
+        Value::String { val, .. } => Some(val.clone()),
+        Value::Record { val, .. } => ["path", "name"]
+            .iter()
+            .find_map(|k| val.get(*k).and_then(|v| v.as_str().ok().map(String::from))),
+        _ => None,
+    }
+}
+
+/// What `gui preview` shows for a row without a closure: the named file's
+/// text (first `max_bytes`), a directory listing, or the row itself.
+pub fn preview_text(row: &Value, cwd: &Path, max_bytes: usize, config: &Config) -> String {
+    if row.is_nothing() {
+        return String::new();
+    }
+    if let Some(name) = path_of(row) {
+        let path = resolve_path(cwd, &name);
+        if path.is_dir() {
+            return dir_listing(&path);
+        }
+        if path.is_file() {
+            return file_head(&path, max_bytes);
+        }
+    }
+    block_text(row, config)
+}
+
+/// `name` relative to `cwd`, unless it is absolute. A leading `~` is the
+/// home directory.
+pub fn resolve_path(cwd: &Path, name: &str) -> PathBuf {
+    let expanded = match name.strip_prefix("~") {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => std::env::var_os("HOME")
+            .map(|home| PathBuf::from(home).join(rest.trim_start_matches('/')))
+            .unwrap_or_else(|| PathBuf::from(name)),
+        _ => PathBuf::from(name),
+    };
+    if expanded.is_absolute() {
+        expanded
+    } else {
+        cwd.join(expanded)
+    }
+}
+
+fn dir_listing(path: &Path) -> String {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return format!("cannot read directory {}", path.display());
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(Result::ok)
+        .map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if e.path().is_dir() {
+                format!("{name}/")
+            } else {
+                name
+            }
+        })
+        .collect();
+    names.sort();
+    names.join("\n")
+}
+
+fn file_head(path: &Path, max_bytes: usize) -> String {
+    let Ok(file) = std::fs::File::open(path) else {
+        return format!("cannot open {}", path.display());
+    };
+    let mut buf = Vec::new();
+    if file.take(max_bytes as u64).read_to_end(&mut buf).is_err() {
+        return format!("cannot read {}", path.display());
+    }
+    if buf.contains(&0) {
+        let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        return format!("binary file, {len} bytes");
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lone_record_is_transposed() {
+        let mut r = Record::new();
+        r.push("a", Value::test_int(1));
+        r.push("b", Value::test_int(2));
+        let rows = rows_of(&Value::test_record(r));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(columns_of(&rows), ["column", "value"]);
+    }
+
+    #[test]
+    fn primitives_get_a_value_column() {
+        let rows = rows_of(&Value::test_list(vec![
+            Value::test_int(1),
+            Value::test_int(2),
+        ]));
+        assert_eq!(columns_of(&rows), ["value"]);
+        assert_eq!(cell(&rows[1], "value"), Some(&Value::test_int(2)));
+    }
+
+    #[test]
+    fn preview_of_a_non_file_shows_the_row() {
+        let mut r = Record::new();
+        r.push("event", Value::test_string("enter"));
+        let text = preview_text(
+            &Value::test_record(r),
+            Path::new("/"),
+            1024,
+            &Config::default(),
+        );
+        assert_eq!(text, "event: enter");
+    }
+}

@@ -1,0 +1,78 @@
+[package]
+name = "nu_plugin_gpui"
+version = "0.1.0"
+authors = ["Darren Schroeder"]
+edition = "2024"
+description = "A Nushell plugin that builds desktop GUIs from composable `gui` commands, drawn with GPUI"
+license = "MIT"
+repository = "https://github.com/fdncred/nu_plugin_gpui"
+readme = "README.md"
+keywords = ["nushell", "plugin", "gui", "gpui"]
+categories = ["command-line-utilities", "gui"]
+include = ["/src", "/tests", "/build.rs", "/README.md", "/LICENSE"]
+
+[dependencies]
+nu-plugin = "0.117.0"
+nu-protocol = "0.117.0"
+
+# gpui-kit pins a matching set of GPUI, platform, gpui-component and asset
+# crates. It is renamed to `gpui` so GPUI paths and macro output resolve
+# through the kit. nu_plugin_to_gui uses the same setup. Its test support
+# brings GPUI's offscreen renderers, which `gui run --term` draws with, and
+# `render_to_image`, which `gui run --snapshot` uses.
+gpui = { package = "gpui-kit", version = "0.11.0", features = ["test-support"] }
+
+anyhow = "1.0.105"
+base64 = "0.23.1"
+futures = "0.3.34"
+icy_sixel = "0.7.0"
+# The image type GPUI's offscreen renderers return; features come from GPUI.
+image = { version = "0.25.10", default-features = false }
+png = "0.18.1"
+# A `gui run --term` window implements GPUI's platform window, which must
+# say it has no native handle.
+raw-window-handle = "0.6.2"
+serde = { version = "1.0.229", features = ["derive"] }
+typetag = "0.2.23"
+
+[target."cfg(unix)".dependencies]
+libc = "0.2.191"
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Threading"] }
+# GPUI's own offscreen renderers are Metal on macOS and wgpu on Linux. On
+# Windows it has none, so `gui run --term` uses wgpu's there, as fffinder does.
+gpui-pre-wgpu = { version = "0.3.14", features = ["test-support"] }
+# The window handle type GPUI's Windows platform window returns.
+windows = { version = "0.62.2", features = ["Win32_Foundation"] }
+
+[dev-dependencies]
+nu-parser = "0.117.0"
+nu-plugin-test-support = "0.117.0"
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.build-dependencies]
+pkg-config = "0.3.34"
+
+[profile.release]
+strip = "debuginfo"
+lto = "thin"
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"
+strip = "symbols"
+
+# `cargo binstall` downloads the archives dist uploads to each GitHub release.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }{ archive-suffix }"
+bin-dir = "{ name }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "txz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "zip"
+
+[package.metadata.binstall.overrides.aarch64-pc-windows-msvc]
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "zip"

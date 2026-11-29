@@ -1,0 +1,67 @@
+use nu_plugin::{EngineInterface, EvaluatedCall, PluginCommand};
+use nu_protocol::{Category, Example, LabeledError, PipelineData, Signature, Type, Value};
+
+use crate::GpuiPlugin;
+
+/// `gui`: the family's help page.
+pub struct Gui;
+
+impl PluginCommand for Gui {
+    type Plugin = GpuiPlugin;
+
+    fn name(&self) -> &str {
+        "gui"
+    }
+
+    fn description(&self) -> &str {
+        "Build desktop GUIs from composable commands, drawn with GPUI."
+    }
+
+    fn extra_description(&self) -> &str {
+        r#"Builders add widgets to a `gui` value; `gui run` opens the window and returns a record when it closes:
+
+    ls | gui split [(gui table --columns [name size]) (gui preview)] | gui run
+
+Builders take nothing, a gui value, or data. Containers (row, column, split, tab, box, form) take their
+children as a list of gui values built in subexpressions. Widgets get ids like table-0 unless --id is
+given. A widget shows, in order of preference: its --data, what its closure returns for its --from
+widget's current value, data piped into its subexpression, then the pipeline's data.
+
+Every hook gets the state record {action, event, focused, selected, values, ...} as $in and returns:
+  nothing                                   no change
+  {action: submit, selected?: any}          close the window; gui run returns that selection
+  {action: quit}                            close the window
+  {action: update, values?: {id: v}, data?, title?}   set widget values, replace data, retitle
+  {action: notify, message: str, level?: info|success|warning|error}   show a toast
+  anything else                             replaces the pipeline data, so tables showing it redraw
+
+`gui debug` runs the same GUI without a window and replays --events, for tests and scripts."#
+    }
+
+    fn signature(&self) -> Signature {
+        Signature::build("gui")
+            .category(Category::Viewers)
+            .input_output_types(vec![(Type::Nothing, Type::String)])
+    }
+
+    fn examples(&self) -> Vec<Example<'_>> {
+        vec![Example {
+            example: "gui",
+            description: "Show this help and the list of gui commands.",
+            result: None,
+        }]
+    }
+
+    fn run(
+        &self,
+        _plugin: &GpuiPlugin,
+        engine: &EngineInterface,
+        call: &EvaluatedCall,
+        _input: PipelineData,
+    ) -> Result<PipelineData, LabeledError> {
+        Ok(PipelineData::value(
+            Value::string(engine.get_help()?, call.head),
+            None,
+        ))
+    }
+}

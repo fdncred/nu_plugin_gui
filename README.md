@@ -1,0 +1,237 @@
+# nu_plugin_gpui
+
+The `gui` commands build desktop windows out of Nushell pipelines, the way the `tui` commands build terminal screens. Each builder adds a widget, containers nest them, and `gui run` opens the window and returns a record when it closes. [GPUI](https://www.gpui.rs) draws it, with the widgets from [gpui-kit](https://gpui-kit.com).
+
+```nu
+ls | gui split [(gui table --columns [name size]) (gui preview)] | gui run | get selected.name
+```
+
+![A file table with a preview pane](docs/screenshots/files.png)
+
+Double-click a row and the window closes and hands that row to the rest of the pipeline.
+
+## Install
+
+```nu
+cargo install --path .
+plugin add ~/.cargo/bin/nu_plugin_gpui
+plugin use gpui
+```
+
+The plugin builds against the 0.117.0 Nushell crates. So far it has only run on macOS. It passes clippy on Windows and hasn't been built on Linux yet. Linux needs `libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev` on Debian and Ubuntu, and `build.rs` names any that are missing.
+
+## Building a GUI
+
+Builders take nothing, a `gui` value or plain data, and return a `gui` value with one more widget. Top-level widgets stack top to bottom. Containers take their children as a list, each built in its own subexpression:
+
+```nu
+gui label 'Sign in' --size h2
+| gui form [
+    (gui textbox --id name --label Name)
+    (gui textbox --id pass --label Password --password)
+    (gui select [admin user guest] --id role --label Role)
+]
+| gui checkbox 'Remember me' --id remember
+| gui row [(gui button 'Sign in' --variant primary {|| {action: submit} }) (gui button Cancel {|| {action: quit} })]
+| gui run
+| get values
+```
+
+![A sign-in form](docs/screenshots/form.png)
+
+Every widget has an id. Set it with `--id`, or the builder picks one like `table-0`. The ids key `values` in the result, and `--from` and hooks use them to find a widget.
+
+`gui run` blocks until the window closes, and Ctrl-C in the shell closes it. Plain data piped straight into `gui run` opens as a table, so `ps | gui run` works.
+
+`gui debug` runs the same GUI without a window. It replays `--events` and returns what `gui run` would have, plus what each widget shows. The tests use it, and so can scripts:
+
+```nu
+gui textbox --id name | gui debug --events [{change: name, value: Ada} {submit: name}] | get selected
+# => Ada
+```
+
+## In the terminal
+
+`gui run --term` draws the GUI inside the terminal, and the terminal's mouse and keys drive it. It returns the same record a window would.
+
+```nu
+ls | gui table | gui run --term | get selected.name
+```
+
+The terminal has to show kitty graphics, as kitty, Ghostty, WezTerm, iTerm2 and Rex do, or sixel images. If it shows neither, or there's no GPU to draw with, `gui run --term` opens a normal window.
+
+- The GUI fills the terminal and resizes with it, so `--size` doesn't apply.
+- With the `system` theme, the GUI goes dark or light to match the terminal's background, if the terminal reports it.
+- A terminal that reports the mouse in pixels gets exact clicks. Other terminals report a cell, and the click lands in the middle of it.
+- Terminals don't pass Cmd chords to the program inside them. Bind Ctrl chords for anything that has to work in both places.
+- A hook that prints draws over the GUI.
+
+## Commands
+
+| Command | Adds |
+| --- | --- |
+| `gui` | Help for the family |
+| `gui run` | Opens the window and waits. `--title`, `--size`, `--theme`, `--font-size`, `--refresh`, `--term`, `--snapshot` |
+| `gui debug` | Runs without a window and replays `--events` |
+| `gui bind` | A key chord that runs a hook |
+| `gui menu` | A menu bar with submenus and shortcut keys |
+| `gui row`, `gui column` | Children side by side, or top to bottom. `--scroll` makes a column scroll |
+| `gui split` | Resizable panes |
+| `gui tab` | A page of a tab bar. Tabs next to each other share one bar |
+| `gui box` | A titled, outlined group |
+| `gui form` | Inputs as labelled rows |
+| `gui label` | Text. `--titlebar` sets the window title and `--status` fills the status bar |
+| `gui markdown` | Rendered Markdown |
+| `gui image` | An image file |
+| `gui progress` | A progress bar |
+| `gui separator` | A dividing line with an optional caption |
+| `gui preview` | The file or value behind the highlighted row of a table, tree or list |
+| `gui log` | Lines of text, newest at the bottom |
+| `gui chart` | A bar, line, area or pie chart |
+| `gui button` | A button that runs a hook |
+| `gui textbox` | A text field. `--rows` makes it multi-line, `--password` hides it |
+| `gui checkbox`, `gui switch`, `gui radio`, `gui slider` | A checkbox, a toggle switch, radio buttons, a slider |
+| `gui select` | A dropdown with a search box |
+| `gui search` | A box that filters tables, trees, lists and logs as you type |
+| `gui table` | A table with sortable columns. `--multi` adds check boxes |
+| `gui tree` | Nested data, or a directory with `--walk` |
+| `gui list` | Items to pick one or several from |
+
+Every builder takes `--id`, `--focus`, `--width` and `--height`. A size is pixels like `200`, a percent like `'30%'`, or a share of the free space like `'1fr'`. Tables, trees, previews, charts and containers stretch to fill, and the other widgets keep their natural size.
+
+![Tabs, a slider, a switch, radio buttons, a progress bar and a chart](docs/screenshots/tour.png)
+
+## Where a widget's data comes from
+
+A widget that shows data uses the first of these it has:
+
+1. Its own `--data`.
+2. The current value of its `--from` widget, passed through its closure if it has one. For a table, tree, list or select, that value is the highlighted row or item.
+3. Data piped into the subexpression that built it, as in `gui split [(ls | gui table) (ps | gui table)]`.
+4. The pipeline's data.
+
+A preview without `--from` follows the first table, tree or list. Closures run in the shell while the window keeps responding, and their widget shows `loading…` until they return.
+
+```nu
+gui textbox --id name | gui label --from name {|n| $'Hello, ($n)!' } | gui run
+```
+
+## Hooks
+
+Buttons, `--on-change`, `--on-select`, `--on-submit`, `gui bind`, menu items and the `gui run --refresh` hook all work the same way. The hook gets the state record as `$in`, and as its first parameter if it declares one. What it returns decides what happens:
+
+| Hook returns | Effect |
+| --- | --- |
+| nothing | No change |
+| `{action: submit, selected?: any}` | Closes the window. `gui run` returns that `selected`, or the current selection |
+| `{action: quit}` | Closes the window |
+| `{action: update, values?: {id: value}, data?: any, title?: string}` | Sets widget values, replaces the pipeline data, retitles the window |
+| `{action: notify, message: string, level?: info\|success\|warning\|error}` | Shows a toast. It can carry `values`, `data` and `title` too |
+| anything else | Replaces the pipeline data, so every widget showing it redraws |
+
+A hook that fails shows its error in a red toast, and the window stays open.
+
+```nu
+gui label 0 --id count --size h1
+| gui button '+1' {|s| {action: update, values: {count: (($s.values.count | into int) + 1)}} }
+| gui run
+```
+
+Through `values`, a textbox, search or label takes new text, a checkbox or switch a bool, and a slider or progress bar a number. A radio, select or list takes the item or its index, and a tab shows its page when given `true`. A table, tree, log, chart or preview takes the value as new data.
+
+## The state record
+
+Hooks get this record and `gui run` returns it:
+
+| Field | Holds |
+| --- | --- |
+| `action` | `running` inside a hook, `submit` or `quit` once the window has closed |
+| `event` | Inside a hook, `{id, kind, value}` for what fired it |
+| `focused` | The id of the widget used last |
+| `selected` | What was submitted, or the selection of the table, tree, list, select or radio used last |
+| `page` | The page of the first tab bar, if there is one |
+| `values` | Each widget's value by id |
+| `title` | The window title a hook set |
+
+| Widget | Value |
+| --- | --- |
+| textbox, search | its text |
+| checkbox, switch | true or false |
+| slider | a number, an int when every bound is an int |
+| radio, select | the chosen item, or its index with `--index` |
+| table, list | `{index, row}`, plus `checked` with `--multi` |
+| tree | `{path, value}` of the highlighted node |
+| label, markdown | the text shown |
+| progress | the fill, from 0 to 1 |
+| log | the lines |
+| tab | true while its page shows |
+
+Enter in a one-line textbox submits the window with its text. So does a double-click or Enter on a table or list row, which submits the ticked rows with `--multi`, or the highlighted row when none are ticked. An `--on-submit` hook replaces all of that.
+
+Ticking a box also highlights its row, so one click runs `--on-select` twice. The first run has `event.kind` set to `check`, an up-to-date `checked`, and the old highlighted row in `row`.
+
+## Keys
+
+`gui bind` and menu `key` fields take chords like `cmd-s`, `ctrl+r`, `alt-shift-x`, `f5` or `escape`. `cmd` is the Command key on macOS and the Windows or Super key elsewhere. Cmd-W or Ctrl-W closes the window unless a bind takes it.
+
+## Configuration
+
+```nu
+$env.config.plugins.gpui = {
+    theme: system   # light, dark or system
+    font_size: 15   # base size in pixels, 6 to 64
+}
+```
+
+`gui run --theme` and `--font-size` override these for one window.
+
+## Limits
+
+- A builder reads its whole input before it returns, because a plugin can't pass an unread stream on to the next command. A list stream stops at 100,000 rows without a warning. A slow or endless stream like `^tail -f log.txt | gui log` blocks until it ends, so return new data from `gui run --refresh` to keep a widget growing.
+- Values print with Nushell's default config. Asking the shell for its config breaks the plugin connection when the shell is newer than the plugin's crates.
+- Images load from files, not URLs.
+- Recent Nushell parses Markdown in `open README.md`. Use `open --raw README.md | gui markdown`.
+- `gui tree --walk` reads at most 10,000 entries.
+
+## Demos
+
+`examples/demos.nu` has ten utilities, from a yes-or-no question up to a system dashboard, plus smaller demos of single features. Load them with `use examples/demos.nu *`.
+
+<p>
+  <img src="docs/screenshots/disk.png" width="49%" alt="demo disk: a chart and a table of what takes up a folder">
+  <img src="docs/screenshots/git.png" width="49%" alt="demo git: changed files with the diff of the highlighted one">
+  <img src="docs/screenshots/rename.png" width="49%" alt="demo rename: find and replace on file names, previewed">
+  <img src="docs/screenshots/todo.png" width="49%" alt="demo todo: a to-do list kept in a nuon file">
+</p>
+
+| Demo | What it is |
+| --- | --- |
+| `demo confirm 'Delete it?'` | A yes-or-no question that returns a bool |
+| `ls \| demo pick` | Pick a row, or several with `--multi`, from anything piped in |
+| `demo convert 1.5 GiB` | A file size in every unit, as you type |
+| `demo env` | Environment variables, filtered, with each value shown whole |
+| `demo disk ~/Downloads` | What takes up a folder, as a chart and a table you can walk into |
+| `demo timer 25` | A countdown with a toast at zero |
+| `demo git` | Stage and unstage files with their diffs beside them |
+| `demo todo` | A to-do list kept in a nuon file |
+| `demo rename ~/Pictures` | Find-and-replace renames, plain or regex, previewed before they run |
+| `demo dashboard` | Memory, CPU per core, processes, disks and network, refreshing itself |
+| `demo files`, `form`, `counter`, `clock`, `procs`, `config`, `tour` | One feature each |
+
+The ten utilities take `--term` to draw in the terminal and `--events` to run without a window. `examples/test-demos.nu` uses `--events` to check each one:
+
+```nu
+nu --plugins '[target/release/nu_plugin_gpui]' examples/test-demos.nu
+```
+
+## Tests
+
+```nu
+cargo test
+```
+
+The tests drive every widget through `gui debug`, so they need no display. `tests/parse.rs` parses every command example, including the ones that open a window. `gui run --snapshot out.png` draws a window to a PNG and closes it, for looking at a layout without clicking anything.
+
+## License
+
+MIT

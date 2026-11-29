@@ -1,0 +1,20 @@
+//! The GUI definition and its runtime state, with no GPUI types.
+//!
+//! - [`app`]: the `gui` custom value builders pass along.
+//! - [`widget`]: one widget per builder call.
+//! - [`session`]: one window's state machine, driven by the GPUI view and
+//!   by `gui debug`.
+//! - [`hooks`]: what a hook's return value means.
+
+pub mod app;
+pub mod drive;
+pub mod hooks;
+pub mod session;
+pub mod size;
+pub mod text;
+pub mod tree;
+pub mod widget;
+
+pub use app::{Bind, GuiApp, gui_type};
+pub use session::{Effect, Event, Session};
+pub use widget::{Kind, Widget};
