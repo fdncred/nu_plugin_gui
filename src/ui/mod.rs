@@ -158,7 +158,7 @@ fn open(mut launch: Launch, platform: &HybridPlatform, windows: &Windows, cx: &m
         platform.next_window_in_terminal(term);
     }
     let result = gpui::open_window(options, cx, |window, cx| {
-        cx.new(|cx| GuiWindow::new(launch, window, cx))
+        cx.new(|cx| GuiWindow::new(launch, in_terminal, window, cx))
     });
     let term = platform.take_opened();
     match result {

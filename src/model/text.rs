@@ -16,6 +16,17 @@ pub fn cell_text(value: &Value, config: &Config) -> String {
     }
 }
 
+/// What a value is, without walking it: `12 rows`, `a record of 3
+/// fields`, or a plain value's type. `Value::get_type` would visit every
+/// item of a list to name its type.
+pub fn shape(value: &Value) -> String {
+    match value {
+        Value::List { vals, .. } => format!("{} rows", vals.len()),
+        Value::Record { val, .. } => format!("a record of {} fields", val.len()),
+        other => other.get_type().to_string(),
+    }
+}
+
 /// Multi-line text for a value: strings as-is, records as `key: value`
 /// lines, lists one item per line, everything else as one line.
 pub fn block_text(value: &Value, config: &Config) -> String {

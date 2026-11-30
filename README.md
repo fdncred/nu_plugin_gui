@@ -205,13 +205,25 @@ ps | gui split [(gui table --columns [pid name]) (gui preview {|p| $p | to nuon 
 
 ## Keys
 
-`gui bind` and menu `key` fields take chords like `cmd-s`, `ctrl+r`, `alt-shift-x`, `f5` or `escape`. `cmd` is the Command key on macOS and the Windows or Super key elsewhere. Cmd-W or Ctrl-W closes the window and Cmd-, or Ctrl-, opens its settings, unless a bind takes them.
+`gui bind` and menu `key` fields take chords like `cmd-s`, `ctrl+r`, `alt-shift-x`, `f5` or `escape`. `cmd` is the Command key on macOS and the Windows or Super key elsewhere. Esc, Cmd-W or Ctrl-W closes the window, as its close button does, and `gui run` returns with `action: quit`. Cmd-, or Ctrl-, opens the settings and F12 opens the inspector. A bind takes any of these first, and Esc closes an open dropdown, menu or dialog before the window.
 
 ## Settings
 
 The button at the right of the status bar, or Cmd-, on macOS and Ctrl-, on Linux and Windows, opens the window's settings: light, dark or system theme, the font size, the text font and the code font (any installed font), whether a `--refresh` hook runs, and the settings button itself. The shortcut opens the settings when the button is hidden, and a window drawn with `--term` gets the button too, since a terminal may not pass the shortcut on.
 
 What you pick, all but the refresh switch, is saved in `nu_plugin_gui.json` in Nushell's config directory (`$env.XDG_CONFIG_HOME/nushell` when that is set), and every later window starts with it. Picking Default for a font forgets the pick. Delete the file to start over.
+
+## Inspector
+
+F12 docks an inspector at the right of the window, and F12 again closes it. On a Mac keyboard, hold fn for F12 unless the function keys are set to work as standard keys. While it is open, the pointer is a crosshair over the GUI, the widget under it gets a blue outline, and the top of the panel shows everything the window knows about that widget:
+
+- **Widget**: its id, command, the containers it is in, every option its builder took, where its data comes from, how many rows it shows, its value as hooks see it in `values`, its selection, the widgets that follow it with `--from`, its hooks, and the GPUI control that draws it with that control's own state.
+- **Pointer**: the position in the window and in the widget, the widget's bounds, the keys held, and the last key and click. The last key is named the way `gui bind` takes it.
+- **Window**: title, size and scale, theme, fonts, `--refresh`, the focused widget, running hooks and bound keys.
+
+The bottom of the panel is the event log: the events, the hooks and closures they started, and what each returned and how long it took. It shows the widget's entries, or all of them with each one's widget, and it scrolls on its own, so the panel never grows with it. Entries are numbered from when the window opened, oldest at the top. The log keeps the last 200 from the moment the window opens, so the inspector shows what led up to opening it, and a number that doesn't start at 1 means older entries have dropped off. It stays on the newest entry unless you scroll up. Drag the line between the two parts to give either more room.
+
+The GUI keeps working while the inspector is open, so you can click and type and watch the events arrive. Alt-click a widget to pin the panel to it, so the pointer can cross other widgets on the way to the panel; Alt-click it again to let go. A `--password` textbox's text shows as `(hidden)`. The inspector works the same with `--term`.
 
 ## Configuration
 

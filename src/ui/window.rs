@@ -12,7 +12,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::channel::oneshot;
 use gpui::base::actions::Confirm;
@@ -61,7 +61,8 @@ use unicode_width::UnicodeWidthStr as _;
 use super::controls::{ItemsDelegate, OnCheck, Rows, RowsDelegate};
 use super::style;
 use crate::model::Session;
-use crate::model::hooks::Level;
+use crate::model::hooks::{self, Level};
+use crate::model::inspect::{self, EventLog};
 use crate::model::ls_colors::NameStyles;
 use crate::model::paint::{Painted, Spans, Style as TermStyle};
 use crate::model::saved::{Pick, SavedSettings};
@@ -73,6 +74,10 @@ use crate::model::tree::TreeNode;
 use crate::model::widget::{ChartKind, Kind, LabelPlacement, MenuItem, Variant, Widget};
 use crate::model::{ansi, syntax};
 use crate::runtime::{CallError, CallRequest, Launch, WindowSettings};
+
+mod inspector;
+
+use inspector::{Inspector, TOGGLE_KEY};
 
 /// Key context of the window, for key bindings.
 const KEY_CONTEXT: &str = "NuGui";
@@ -102,6 +107,9 @@ enum FontRole {
     /// Previews and logs.
     Mono,
 }
+
+/// The event kind a `--refresh` tick gives its hook.
+const REFRESH: &str = "refresh";
 
 /// How long a hook runs before the window says it is working. Most hooks
 /// finish well inside it, and a popup that flashes is worse than none.
@@ -302,13 +310,17 @@ impl HookCount {
     }
 }
 
-/// Which session callback a closure result goes to.
+/// Which session callback a closure result goes to, and what the log says
+/// about it once it returns.
 enum Pending {
     /// `busy`: a one-off action started it (a click, Enter, a key bind, a
     /// menu item), so the window says when it runs long. Hooks that run per
     /// keystroke, drag step or tick, `--refresh` ones included, stay quiet.
+    /// `widget` and `kind` name the event that ran it.
     Hook {
         busy: bool,
+        widget: String,
+        kind: String,
     },
     Source {
         id: String,
@@ -494,11 +506,28 @@ pub struct GuiWindow {
     /// The settings' text and monospace font pickers, made the first time
     /// the settings open.
     font_pickers: Option<(FontPicker, FontPicker)>,
+    /// What happened in the window, for the inspector. It is kept from the
+    /// start, so opening the inspector shows what led up to it.
+    events: EventLog,
+    /// The inspector, while it is open (F12).
+    inspector: Option<Inspector>,
+    /// Counts the times the session may have changed, so the inspector
+    /// works out a widget's facts again only then.
+    changes: u64,
+    /// The window is drawn in the terminal (`gui run --term`).
+    in_terminal: bool,
     _subscriptions: Vec<Subscription>,
 }
 
 impl GuiWindow {
-    pub fn new(launch: Launch, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// The view of a window `gui run` opened, drawn in the terminal when
+    /// `in_terminal`.
+    pub fn new(
+        launch: Launch,
+        in_terminal: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let Launch {
             mut session,
             settings,
@@ -526,6 +555,10 @@ impl GuiWindow {
             settings_button,
             refresh_paused: false,
             font_pickers: None,
+            events: EventLog::default(),
+            inspector: None,
+            changes: 0,
+            in_terminal,
             _subscriptions: Vec::new(),
         };
         this.chords = this.parse_chords(cx);
@@ -625,6 +658,12 @@ impl GuiWindow {
             event,
             Event::Click(_) | Event::Submit(_) | Event::Key(_) | Event::Menu(..) | Event::Check(..)
         );
+        if !self.session.is_finished() && !matches!(event, Event::Refresh) {
+            self.events.push(
+                inspect::event_widget(&event),
+                inspect::describe_event(&self.session, &event),
+            );
+        }
         let effects = self.session.handle(event);
         self.run_effects(effects, busy, window, cx);
         cx.notify();
@@ -639,24 +678,40 @@ impl GuiWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Every change to the session is followed by this, effects or not.
+        self.changes += 1;
         for effect in effects {
             match effect {
                 Effect::Hook { closure, input } => {
-                    self.eval(closure, input, Pending::Hook { busy }, window, cx)
+                    let (widget, kind) = hooks::event_of(&input).unwrap_or(("", "hook"));
+                    let (widget, kind) = (widget.to_string(), kind.to_string());
+                    if kind != REFRESH {
+                        self.events
+                            .push(Some(&widget), format!("{kind} hook started"));
+                    }
+                    let pending = Pending::Hook { busy, widget, kind };
+                    self.eval(closure, input, pending, window, cx)
                 }
                 Effect::Source {
                     id,
                     generation,
                     closure,
                     input,
-                } => self.eval(
-                    closure,
-                    input,
-                    Pending::Source { id, generation },
-                    window,
-                    cx,
-                ),
+                } => {
+                    self.events.push(Some(&id), "closure started".into());
+                    self.eval(
+                        closure,
+                        input,
+                        Pending::Source { id, generation },
+                        window,
+                        cx,
+                    )
+                }
                 Effect::Notify(notice) => {
+                    self.events.push(
+                        None,
+                        format!("{} toast: {}", notice.level.name(), notice.message),
+                    );
                     let message = notice.message.clone();
                     let note = match notice.level {
                         Level::Info => Notification::info(message),
@@ -666,8 +721,14 @@ impl GuiWindow {
                     };
                     window.push_notification(note, cx);
                 }
-                Effect::Title(title) => window.set_window_title(&title),
-                Effect::Theme(choice) => self.set_theme(choice, window, cx),
+                Effect::Title(title) => {
+                    self.events.push(None, format!("title set to {title:?}"));
+                    window.set_window_title(&title)
+                }
+                Effect::Theme(choice) => {
+                    self.events.push(None, format!("{} theme", choice.name()));
+                    self.set_theme(choice, window, cx)
+                }
                 Effect::Close => self.finish(window, cx),
             }
         }
@@ -695,9 +756,10 @@ impl GuiWindow {
         {
             return;
         }
-        if let Pending::Hook { busy: true } = pending {
+        if let Pending::Hook { busy: true, .. } = pending {
             self.hook_started(cx);
         }
+        let started = Instant::now();
         cx.spawn_in(window, async move |this, cx| {
             // The session shows an error as its message.
             let result = result
@@ -706,8 +768,15 @@ impl GuiWindow {
                 .map_err(|err| err.to_string());
             let _ = this.update_in(cx, |this, window, cx| {
                 match pending {
-                    Pending::Hook { busy } => {
-                        let effects = this.session.hook_done(result);
+                    Pending::Hook { busy, widget, kind } => {
+                        let outcome = hooks::outcome(result);
+                        let text = inspect::describe_hook(&kind, &outcome, started.elapsed());
+                        if kind == REFRESH {
+                            this.events.refreshed(text);
+                        } else {
+                            this.events.push(Some(&widget), text);
+                        }
+                        let effects = this.session.apply_outcome(outcome);
                         // A hook it leads to starts before this one counts
                         // as finished, so the busy popup stays up between.
                         this.run_effects(effects, busy, window, cx);
@@ -716,6 +785,8 @@ impl GuiWindow {
                         }
                     }
                     Pending::Source { id, generation } => {
+                        let text = inspect::describe_source(&result, started.elapsed());
+                        this.events.push(Some(&id), text);
                         let effects = this.session.source_done(&id, generation, result);
                         this.run_effects(effects, false, window, cx);
                     }
@@ -773,11 +844,18 @@ impl GuiWindow {
             return;
         }
         // The platform's shortcuts to close the window and open its
-        // settings, unless a bind took them.
-        if platform_chord(&event.keystroke, "w") {
+        // settings, Escape, and the inspector's key, unless a bind took
+        // them. An open dropdown, menu or dialog takes Escape before it
+        // gets here, so Escape closes that first.
+        let key = &event.keystroke;
+        let plain = |name: &str| key.key == name && !key.modifiers.modified();
+        if plain(TOGGLE_KEY) {
+            cx.stop_propagation();
+            self.toggle_inspector(window, cx);
+        } else if plain("escape") || platform_chord(key, "w") {
             cx.stop_propagation();
             self.dispatch(Event::Close, window, cx);
-        } else if platform_chord(&event.keystroke, ",") {
+        } else if platform_chord(key, ",") {
             cx.stop_propagation();
             self.open_settings(window, cx);
         }
@@ -989,7 +1067,9 @@ impl GuiWindow {
                                         cx,
                                     );
                                 }
-                                InputEvent::Focus => this.session.focused = Some(wid.clone()),
+                                InputEvent::Focus => {
+                                    this.dispatch(Event::Focus(wid.clone()), window, cx)
+                                }
                                 _ => {}
                             }
                         },
@@ -1036,7 +1116,9 @@ impl GuiWindow {
                                 InputEvent::PressEnter { .. } => {
                                     this.dispatch(Event::Submit(wid.clone()), window, cx)
                                 }
-                                InputEvent::Focus => this.session.focused = Some(wid.clone()),
+                                InputEvent::Focus => {
+                                    this.dispatch(Event::Focus(wid.clone()), window, cx)
+                                }
                                 _ => {}
                             }
                         },
@@ -1473,16 +1555,13 @@ impl GuiWindow {
                 }
                 let tabs = children[start..i].to_vec();
                 let el = self.render_tabs(&tabs, window, cx);
-                out.push(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_h_0()
-                        .min_w_0()
-                        .child(el)
-                        .into_any_element(),
-                );
+                let wrapper = div().flex().flex_col().flex_1().min_h_0().min_w_0();
+                let shown = self.shown_tab(&tabs).map(|(tab, _)| tab.id.clone());
+                let wrapper = match shown {
+                    Some(id) => self.record(wrapper, &id),
+                    None => wrapper,
+                };
+                out.push(wrapper.child(el).into_any_element());
                 continue;
             }
             i += 1;
@@ -1527,7 +1606,7 @@ impl GuiWindow {
             None if vertical => wrapper.w_full(),
             None => wrapper.justify_center(),
         };
-        wrapper.child(el).into_any_element()
+        self.record(wrapper, &w.id).child(el).into_any_element()
     }
 
     fn render_widget(
@@ -1580,6 +1659,7 @@ impl GuiWindow {
                 for child in w.children.clone() {
                     let label = form_label(&child);
                     let el = self.render_widget(&child, window, cx);
+                    let el = self.record(div().w_full(), &child.id).child(el);
                     let f = match label {
                         Some(l) => field().label(l).child(el),
                         None => field().child(el),
@@ -2016,7 +2096,7 @@ impl GuiWindow {
             };
             let mut panel = resizable_panel()
                 .size_range(px(60.)..px(f32::MAX))
-                .child(div().size_full().p_1().child(el));
+                .child(self.record(div().size_full().p_1(), &child.id).child(el));
             if !sizes.is_empty() && i < last {
                 panel = panel.size(px(px_sizes[i]));
             }
@@ -2025,17 +2105,24 @@ impl GuiWindow {
         group.into_any_element()
     }
 
+    /// The tab a run of neighbouring tabs shows, and its index.
+    fn shown_tab<'a>(&self, tabs: &'a [Widget]) -> Option<(&'a Widget, usize)> {
+        let bar = self.session.tab_group_of(&tabs.first()?.id);
+        let page = self.session.page(&bar).min(tabs.len() - 1);
+        tabs.get(page).map(|tab| (tab, page))
+    }
+
     fn render_tabs(
         &mut self,
         tabs: &[Widget],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(first) = tabs.first() else {
+        let Some((shown, page)) = self.shown_tab(tabs) else {
             return div().into_any_element();
         };
-        let bar = self.session.tab_group_of(&first.id);
-        let page = self.session.page(&bar).min(tabs.len().saturating_sub(1));
+        let children = shown.children.clone();
+        let bar = self.session.tab_group_of(&shown.id);
         let titles: Vec<String> = tabs
             .iter()
             .map(|t| match &t.kind {
@@ -2043,10 +2130,6 @@ impl GuiWindow {
                 _ => t.id.clone(),
             })
             .collect();
-        let children = tabs
-            .get(page)
-            .map(|t| t.children.clone())
-            .unwrap_or_default();
         let bar_id = bar.clone();
         v_flex()
             .size_full()
@@ -2452,13 +2535,14 @@ impl GuiWindow {
             let Kind::Menu { items } = &menu.kind else {
                 continue;
             };
+            let mut group = h_flex().gap_1();
             for (i, item) in items.iter().enumerate() {
                 let button_id = SharedString::from(format!("{}-{i}", menu.id));
                 let label = item.name.clone();
                 if item.items.is_empty() {
                     let view = view.clone();
                     let menu_id = menu.id.clone();
-                    bar = bar.child(
+                    group = group.child(
                         Button::new(button_id)
                             .ghost()
                             .small()
@@ -2473,7 +2557,7 @@ impl GuiWindow {
                     let view = view.clone();
                     let menu_id = menu.id.clone();
                     let entries = item.items.clone();
-                    bar = bar.child(
+                    group = group.child(
                         Button::new(button_id)
                             .ghost()
                             .small()
@@ -2484,6 +2568,7 @@ impl GuiWindow {
                     );
                 }
             }
+            bar = bar.child(self.record(div(), &menu.id).child(group));
         }
         Some(bar.into_any_element())
     }
@@ -2491,13 +2576,13 @@ impl GuiWindow {
     /// The status bar: `--status` labels, and the settings button at the
     /// right unless it is hidden.
     fn render_status_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let texts: Vec<String> = self
+        let texts: Vec<(String, String)> = self
             .session
             .app
             .iter()
             .into_iter()
             .filter(|w| matches!(&w.kind, Kind::Label(o) if o.placement == LabelPlacement::Status))
-            .map(|w| self.session.text(&w.id))
+            .map(|w| (w.id.clone(), self.session.text(&w.id)))
             .collect();
         if texts.is_empty() && !self.settings_button {
             return None;
@@ -2515,11 +2600,10 @@ impl GuiWindow {
                 .text_size(px(self.settings.font_size * 0.85))
                 .text_color(theme.muted_foreground)
                 .items_center()
-                .children(
-                    texts
-                        .into_iter()
-                        .map(|t| div().child(style::ansi_text(t, &theme))),
-                )
+                .children(texts.into_iter().map(|(id, text)| {
+                    self.record(div(), &id)
+                        .child(style::ansi_text(text, &theme))
+                }))
                 .when(self.settings_button, |bar| {
                     bar.child(div().flex_1()).child(
                         Button::new("gui-settings")
@@ -2547,24 +2631,41 @@ impl Drop for GuiWindow {
 impl Render for GuiWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_controls(window, cx);
+        self.begin_inspector_frame();
+        self.prepare_inspector();
         let theme = cx.theme().clone();
         let roots: Vec<Widget> = self.session.app.widgets.clone();
         let body = self.render_children(&roots, true, window, cx);
         let menu_bar = self.render_menu_bar(cx);
         let status_bar = self.render_status_bar(cx);
-        v_flex()
+        let overlay = self.inspector_overlay(cx);
+        let panel = self.inspector_panel(window, cx);
+        // The GUI, with the inspector docked to its right when it is open.
+        let gui = v_flex()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .children(menu_bar)
+            .child(v_flex().flex_1().min_h_0().p_3().gap_2().children(body))
+            .children(status_bar)
+            .children(overlay);
+        div()
             .id("gui-root")
             .relative()
+            .flex()
             .size_full()
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
+            .when(self.inspector.is_some(), |d| {
+                d.capture_key_down(cx.listener(Self::inspect_key))
+            })
             .bg(theme.background)
             .text_color(theme.foreground)
             .text_size(px(self.settings.font_size))
-            .children(menu_bar)
-            .child(v_flex().flex_1().min_h_0().p_3().gap_2().children(body))
-            .children(status_bar)
+            .child(gui)
+            .children(panel)
             .when(self.busy, |d| d.child(Self::busy_popup(&theme)))
     }
 }
@@ -2726,12 +2827,12 @@ fn settings_panel(view: &Entity<GuiWindow>, cx: &App) -> AnyElement {
     let note = if this.settings.saved.is_some() {
         format!(
             "Saved for new windows too, all but the refresh switch. {SETTINGS_KEYS} opens the \
-             settings with the button hidden."
+             settings with the button hidden, and F12 opens the inspector."
         )
     } else {
         format!(
             "These last until the window closes. {SETTINGS_KEYS} opens the settings with the \
-             button hidden."
+             button hidden, and F12 opens the inspector."
         )
     };
     v_flex()

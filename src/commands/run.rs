@@ -36,8 +36,8 @@ impl PluginCommand for GuiRun {
 
     fn extra_description(&self) -> &str {
         "The result is {action, focused, selected, values, ...}: action is submit when a hook (or \
-Enter on a row or textbox) submitted, quit when a hook quit or the window was closed. Ctrl-C in the \
-shell closes the window. Plain data piped in is shown in a table.
+Enter on a row or textbox) submitted, quit when a hook quit or the window was closed. Esc, Cmd-W \
+(Ctrl-W on Linux and Windows) or Ctrl-C in the shell closes the window. Plain data piped in is shown in a table.
 
 The settings button at the right of the status bar, or Cmd-, (Ctrl-, on Linux and Windows), opens the \
 window's settings: the theme, the font size, the text and code fonts, whether --refresh runs, and the \
@@ -45,6 +45,10 @@ button itself. What you pick there, all but the refresh switch, is saved in nu_p
 Nushell's config directory, and later windows start with it. $env.config.plugins.gui sets what you \
 haven't picked: .theme (light, dark or system), .font_size, .font, .mono_font and .settings_button. \
 The flags override both for one window.
+
+F12 docks an inspector at the right of the window that shows everything the window knows about the \
+widget under the pointer: its options, data, value, hooks and control, and the events it got. \
+Alt-click a widget to pin the inspector to it; F12 again closes it.
 
 With --term the GUI is drawn in the terminal instead, with the kitty graphics protocol or sixel, and \
 the terminal's mouse and keys work it; Ctrl-C closes it. A terminal that shows neither, or no GPU to \

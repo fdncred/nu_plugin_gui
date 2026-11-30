@@ -108,6 +108,28 @@ pub struct Selection {
     pub path: Option<String>,
 }
 
+/// Where a widget's content comes from, by the data rules: its `--from`
+/// widget, else its own data, else an ancestor's, else the pipeline's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DataSource {
+    /// The widget's current value, as `--from` reads it.
+    From(String),
+    /// A preview without `--from` follows the first table, tree or list.
+    FirstSelectable(String),
+    /// The items given to a radio, select or list.
+    Items,
+    /// The text or path given to a label, markdown or image.
+    Fixed,
+    /// A `gui tree --walk` directory.
+    Walk(String),
+    /// Its own `--data`, or what was piped into its subexpression.
+    Own,
+    /// The data of the container with this id.
+    Ancestor(String),
+    /// The data piped into the GUI, or a hook's replacement for it.
+    Pipeline,
+}
+
 #[derive(Debug, Clone)]
 enum Finish {
     Submit(Value),
@@ -422,6 +444,66 @@ impl Session {
         fraction.clamp(0.0, 1.0)
     }
 
+    /// The containers `id` is inside, outermost first.
+    pub fn ancestors_of(&self, id: &str) -> &[String] {
+        self.ancestors.get(id).map_or(&[], Vec::as_slice)
+    }
+
+    /// What `values.<id>` holds in the state record hooks receive.
+    ///
+    /// # Returns
+    ///
+    /// The value, or `None` for an unknown id or a widget without a value
+    /// (buttons, containers, previews).
+    pub fn state_value(&self, id: &str) -> Option<Value> {
+        self.widget(id).and_then(|w| self.widget_value(w))
+    }
+
+    /// Where the content of `id` comes from.
+    ///
+    /// # Returns
+    ///
+    /// The source, or `None` for an unknown id or a widget that shows no
+    /// data (buttons, inputs, containers).
+    pub fn data_source(&self, id: &str) -> Option<DataSource> {
+        let w = self.widget(id)?;
+        if !w.kind.shows_data() {
+            return None;
+        }
+        if let Some(from) = &w.from {
+            return Some(DataSource::From(from.clone()));
+        }
+        let fixed = match &w.kind {
+            Kind::Select(o) | Kind::Radio(o) | Kind::List(o) if o.items.is_some() => {
+                return Some(DataSource::Items);
+            }
+            Kind::Tree(o) => {
+                if let Some(dir) = &o.walk {
+                    return Some(DataSource::Walk(dir.clone()));
+                }
+                false
+            }
+            Kind::Label(o) => o.text.is_some(),
+            Kind::Markdown { text } => text.is_some(),
+            Kind::Image { path } => path.is_some(),
+            Kind::Preview { .. } if w.data.is_none() => {
+                if let Some(first) = self.default_preview_source(id) {
+                    return Some(DataSource::FirstSelectable(first));
+                }
+                false
+            }
+            _ => false,
+        };
+        if fixed && w.data.is_none() {
+            return Some(DataSource::Fixed);
+        }
+        Some(match self.data_owner(w) {
+            Some(owner) if owner.id == w.id => DataSource::Own,
+            Some(owner) => DataSource::Ancestor(owner.id.clone()),
+            None => DataSource::Pipeline,
+        })
+    }
+
     /// The state record hooks receive and `gui run` returns:
     /// `{action, event, focused, selected, page, values, title}`.
     pub fn state_record(&self, event: Option<Value>) -> Value {
@@ -598,13 +680,19 @@ impl Session {
 
     /// A hook finished. `Err` is the hook's error message.
     pub fn hook_done(&mut self, result: Result<Value, String>) -> Vec<Effect> {
+        self.apply_outcome(hooks::outcome(result))
+    }
+
+    /// Carry out what a finished hook's result means, for a driver that
+    /// looked at the [`Outcome`] first (the window logs it).
+    ///
+    /// # Returns
+    ///
+    /// The effects the outcome leads to; none once the window has closed.
+    pub fn apply_outcome(&mut self, outcome: Outcome) -> Vec<Effect> {
         if self.finish.is_some() {
             return Vec::new();
         }
-        let outcome = match result {
-            Ok(v) => hooks::interpret(v),
-            Err(err) => Outcome::Error(err),
-        };
         match outcome {
             Outcome::Nothing => Vec::new(),
             Outcome::Submit(selected) => {
@@ -1095,11 +1183,10 @@ impl Session {
         }
     }
 
-    /// Re-resolve every widget that reads `id` through `--from` (or follows
-    /// it as a preview), and the widgets that read those, and so on.
-    fn resolve_dependents(&mut self, id: &str) -> Vec<Effect> {
-        let dependents: Vec<String> = self
-            .app
+    /// The widgets that read `id` through `--from`, or follow it as a
+    /// preview without one.
+    pub fn dependents(&self, id: &str) -> Vec<String> {
+        self.app
             .iter()
             .into_iter()
             .filter(|w| {
@@ -1111,9 +1198,14 @@ impl Session {
                             && self.default_preview_source(&w.id).as_deref() == Some(id)))
             })
             .map(|w| w.id.clone())
-            .collect();
+            .collect()
+    }
+
+    /// Re-resolve every widget that reads `id` through `--from` (or follows
+    /// it as a preview), and the widgets that read those, and so on.
+    fn resolve_dependents(&mut self, id: &str) -> Vec<Effect> {
         let mut effects = Vec::new();
-        for d in dependents {
+        for d in self.dependents(id) {
             effects.extend(self.resolve(&d));
         }
         effects
@@ -1363,7 +1455,8 @@ impl Session {
         }
     }
 
-    fn menu_item(&self, menu: &str, path: &[usize]) -> Option<super::widget::MenuItem> {
+    /// The item at `path` (indexes from the bar down) in menu `menu`.
+    pub fn menu_item(&self, menu: &str, path: &[usize]) -> Option<super::widget::MenuItem> {
         let Some(Widget {
             kind: Kind::Menu { items },
             ..

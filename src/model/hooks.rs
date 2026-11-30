@@ -81,6 +81,57 @@ pub enum Outcome {
     Error(String),
 }
 
+impl Outcome {
+    /// One line saying what the hook asked for, for the inspector's log.
+    pub fn summary(&self) -> String {
+        match self {
+            Outcome::Nothing => "returned nothing".into(),
+            Outcome::Submit(_) => "submitted the window".into(),
+            Outcome::Quit => "quit the window".into(),
+            Outcome::Error(message) => format!("failed: {message}"),
+            Outcome::Update(update) => {
+                let mut parts = Vec::new();
+                if !update.values.is_empty() {
+                    let ids: Vec<&str> = update.values.iter().map(|(id, _)| id.as_str()).collect();
+                    parts.push(format!("set {}", ids.join(", ")));
+                }
+                if let Some(data) = &update.data {
+                    parts.push(format!(
+                        "replaced the data with {}",
+                        super::text::shape(data)
+                    ));
+                }
+                if let Some(title) = &update.title {
+                    parts.push(format!("retitled the window {title:?}"));
+                }
+                if let Some(theme) = update.theme {
+                    parts.push(format!("switched to the {} theme", theme.name()));
+                }
+                if let Some(notice) = &update.notice {
+                    let article = match notice.level {
+                        Level::Info | Level::Error => "an",
+                        Level::Success | Level::Warning => "a",
+                    };
+                    parts.push(format!("showed {article} {} toast", notice.level.name()));
+                }
+                if parts.is_empty() {
+                    "asked for an update that changes nothing".into()
+                } else {
+                    parts.join(", ")
+                }
+            }
+        }
+    }
+}
+
+/// What a hook's result means: its value interpreted, or its error.
+pub fn outcome(result: Result<Value, String>) -> Outcome {
+    match result {
+        Ok(value) => interpret(value),
+        Err(message) => Outcome::Error(message),
+    }
+}
+
 /// Map a hook's return value onto an [`Outcome`].
 pub fn interpret(value: Value) -> Outcome {
     let Value::Record { val, .. } = &value else {
@@ -164,6 +215,19 @@ pub fn event_record(id: &str, kind: &str, value: Value, span: Span) -> Value {
     rec.push("kind", Value::string(kind, span));
     rec.push("value", value);
     Value::record(rec, span)
+}
+
+/// The widget id and event kind in a hook's input, as [`event_record`]
+/// wrote them into its state record. The id is empty for a key or a
+/// refresh tick, which no widget fires.
+///
+/// # Returns
+///
+/// `(id, kind)`, or `None` when the input has no event.
+pub fn event_of(input: &Value) -> Option<(&str, &str)> {
+    let event = input.as_record().ok()?.get("event")?.as_record().ok()?;
+    let field = |name: &str| event.get(name).and_then(|v| v.as_str().ok());
+    Some((field("id")?, field("kind")?))
 }
 
 #[cfg(test)]
