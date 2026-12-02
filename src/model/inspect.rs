@@ -841,14 +841,14 @@ mod tests {
 
     #[test]
     fn hook_outcomes_read_as_what_they_did() {
-        let update = Outcome::Update(Update {
+        let update = Outcome::Update(Box::new(Update {
             values: vec![("status".into(), Value::test_string("ok"))],
             notice: Some(Notice {
                 message: "saved".into(),
                 level: Level::Success,
             }),
             ..Update::default()
-        });
+        }));
 
         let text = describe_hook("click", &update, Duration::from_millis(12));
 
@@ -866,10 +866,10 @@ mod tests {
         );
         let source = describe_source(&Ok(rows()), Duration::ZERO);
         assert_eq!(source, "closure returned 3 rows after 0 ms");
-        let data = Outcome::Update(Update {
+        let data = Outcome::Update(Box::new(Update {
             data: Some(Value::test_string("x")),
             ..Update::default()
-        });
+        }));
         assert_eq!(data.summary(), "replaced the data with string");
     }
 

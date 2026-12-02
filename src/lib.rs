@@ -41,6 +41,7 @@ impl Plugin for GuiPlugin {
             Box::new(GuiDebug),
             Box::new(GuiBind),
             Box::new(GuiMenu),
+            Box::new(GuiPanel),
             // Layout
             Box::new(GuiRow),
             Box::new(GuiColumn),

@@ -34,8 +34,8 @@ pub fn drain(
             )));
         }
         match effect {
-            Effect::Hook { closure, input } => {
-                let result = eval(&closure, input);
+            Effect::Hook { closure, event } => {
+                let result = eval(&closure, session.state_record(Some(event)));
                 queue.extend(session.hook_done(result));
             }
             Effect::Source {
@@ -47,7 +47,12 @@ pub fn drain(
                 let result = eval(&closure, input);
                 queue.extend(session.source_done(&id, generation, result));
             }
-            Effect::Notify(_) | Effect::Title(_) | Effect::Theme(_) | Effect::Close => {}
+            Effect::Notify(_)
+            | Effect::Focus(_)
+            | Effect::Dialog(_)
+            | Effect::Title(_)
+            | Effect::Theme(_)
+            | Effect::Close => {}
         }
     }
     Ok(())
@@ -250,6 +255,13 @@ pub fn debug_record(session: &Session) -> Value {
                     Value::record(r, span)
                 })
                 .collect(),
+            span,
+        ),
+    );
+    rec.push(
+        "dialogs",
+        Value::list(
+            session.dialogs.iter().map(|d| d.to_value(span)).collect(),
             span,
         ),
     );

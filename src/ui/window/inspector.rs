@@ -41,6 +41,12 @@ const PANEL_WIDTH: f32 = 380.;
 /// Most of a narrow window's width the panel takes.
 const PANEL_SHARE: f32 = 0.45;
 
+/// The width of a panel docked on the right of `window`, the inspector's or
+/// a hook's.
+pub(super) fn docked_width(window: &Window) -> Pixels {
+    px(PANEL_WIDTH.min(f32::from(window.viewport_size().width) * PANEL_SHARE))
+}
+
 /// Width of the names in the panel: room for `--case-sensitive`.
 const LABEL_WIDTH: f32 = 128.;
 
@@ -346,7 +352,7 @@ impl GuiWindow {
     ) -> Option<AnyElement> {
         let inspector = self.inspector.as_ref()?;
         let theme = cx.theme().clone();
-        let width = PANEL_WIDTH.min(f32::from(window.viewport_size().width) * PANEL_SHARE);
+        let width = docked_width(window);
         let status = match (&inspector.pinned, &inspector.hovered) {
             (Some(id), _) => format!("Pinned to {id}. Alt-click it to let go."),
             (None, Some(_)) => "Following the pointer. Alt-click a widget to pin it.".into(),
@@ -430,7 +436,7 @@ impl GuiWindow {
         Some(
             v_flex()
                 .flex_none()
-                .w(px(width))
+                .w(width)
                 .h_full()
                 .border_l_1()
                 .border_color(theme.border)

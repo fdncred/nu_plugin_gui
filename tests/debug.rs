@@ -176,3 +176,185 @@ fn search_moves_the_highlight_off_hidden_rows() -> Result<(), ShellError> {
     assert_eq!(out, Value::test_string("gamma"));
     Ok(())
 }
+
+#[test]
+fn a_hook_selects_a_table_row_and_its_on_select_hook_runs() -> Result<(), ShellError> {
+    let out = eval(
+        "([[n]; [a] [b] [c]]
+          | gui table --id t --on-select {|s| {action: update, values: {l: $s.values.t.row.n}} }
+          | gui label --id l
+          | gui bind x {|| {action: update, select: {t: 2}} }
+          | gui debug --events [{key: x}]).values",
+    )?;
+    let values = out.as_record()?;
+    assert_eq!(values.get("l"), Some(&Value::test_string("c")));
+    let table = values.get("t").map(Value::as_record).transpose()?;
+    assert_eq!(
+        table.and_then(|t| t.get("index")),
+        Some(&Value::test_int(2))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_hook_sees_what_the_hooks_before_it_did() -> Result<(), ShellError> {
+    // The bind's update runs the table's --on-select hook, whose state
+    // record is built after the whole update, so it has the new vars.
+    let out = eval(
+        "([[n]; [a] [b]]
+          | gui table --id t --on-select {|s| {action: update, values: {l: $s.vars.n}} }
+          | gui label --id l
+          | gui bind x {|| {action: update, select: {t: 1}, vars: {n: set}} }
+          | gui debug --events [{key: x}]).values.l",
+    )?;
+    assert_eq!(out, Value::test_string("set"));
+    Ok(())
+}
+
+#[test]
+fn vars_last_between_hooks() -> Result<(), ShellError> {
+    let out = eval(
+        "(gui label hi
+          | gui bind x {|s| {action: update, vars: {count: $'($s.vars.count?)1'}} }
+          | gui debug --events [{key: x} {key: x}]).vars.count",
+    )?;
+    assert_eq!(out, Value::test_string("11"));
+    Ok(())
+}
+
+#[test]
+fn a_hook_opens_a_dialog_and_moves_focus() -> Result<(), ShellError> {
+    let out = eval(
+        "gui textbox --id a
+         | gui textbox --id b
+         | gui bind x {|| {action: update, focus: b, dialog: {title: Help, markdown: '# Keys'}} }
+         | gui debug --events [{key: x}]",
+    )?;
+    let rec = out.as_record()?;
+    assert_eq!(rec.get("focused"), Some(&Value::test_string("b")));
+    let dialog = rec.get("dialogs").map(Value::as_list).transpose()?;
+    let dialog = dialog
+        .and_then(|d| d.first())
+        .map(Value::as_record)
+        .transpose()?;
+    assert_eq!(
+        dialog.and_then(|d| d.get("title")),
+        Some(&Value::test_string("Help"))
+    );
+    assert_eq!(
+        dialog.and_then(|d| d.get("markdown")),
+        Some(&Value::test_string("# Keys"))
+    );
+    Ok(())
+}
+
+#[test]
+fn select_and_scroll_warn_about_the_wrong_widget() -> Result<(), ShellError> {
+    let out = eval(
+        "(gui label --id l hi
+          | gui bind x {|| {action: update, select: {l: 0}, scroll: {l: 3}, focus: nobody} }
+          | gui debug --events [{key: x}]).notices.message",
+    )?;
+    let messages: Vec<String> = out
+        .into_list()?
+        .into_iter()
+        .map(Value::into_string)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(
+        messages,
+        [
+            "select: 'l' is a label, not a table, list, select or radio",
+            "scroll: 'l' is a label, not a preview",
+            "focus: no widget has the id 'nobody'",
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_hook_clears_a_table_highlight_with_null() -> Result<(), ShellError> {
+    let out = eval(
+        "([[n]; [a] [b]]
+          | gui table --id t
+          | gui bind x {|| {action: update, select: {t: null}} }
+          | gui debug --events [{select: t, index: 1} {key: x}]).values.t.index",
+    )?;
+    assert_eq!(out, Value::test_nothing());
+    Ok(())
+}
+
+#[test]
+fn a_hook_docks_replaces_and_closes_a_panel() -> Result<(), ShellError> {
+    // Space toggles the panel, and the table's --on-select hook, run by the
+    // same update's select, sees it open and replaces its text.
+    let run = |keys: &str| {
+        eval(&format!(
+            "([[n]; [a] [b]]
+              | gui table --id t --on-select {{|s|
+                  if $s.panel? != null {{ {{action: update, panel: {{markdown: $s.values.t.row.n}}}} }}
+                }}
+              | gui bind space {{|s|
+                  {{action: update, panel: (if $s.panel? == null {{ {{title: T, markdown: x}} }})}}
+                }}
+              | gui bind j {{|| {{action: update, select: {{t: 1}}}} }}
+              | gui debug --events [{keys}]).panel?"
+        ))
+    };
+    let open = run("{key: space} {key: j}")?;
+    let open = open.as_record()?;
+    assert_eq!(open.get("markdown"), Some(&Value::test_string("b")));
+    assert_eq!(open.get("title"), Some(&Value::test_nothing()));
+    assert_eq!(run("{key: space} {key: space}")?, Value::test_nothing());
+    Ok(())
+}
+
+#[test]
+fn a_panel_docked_from_the_start_toggles_like_any_other() -> Result<(), ShellError> {
+    // `gui panel` opens the window with the same panel hooks see, so Space
+    // closes it first and brings it back for the row highlighted then.
+    let run = |keys: &str| {
+        eval(&format!(
+            "([[n]; [a] [b]]
+              | gui table --id t
+              | gui bind space {{|s|
+                  {{action: update, panel: (if $s.panel? == null {{ {{markdown: $s.values.t.row.n}} }})}}
+                }}
+              | gui bind j {{|| {{action: update, select: {{t: 1}}}} }}
+              | gui panel a --title T
+              | gui debug --events [{keys}]).panel?"
+        ))
+    };
+    let first = run("")?;
+    assert_eq!(
+        first.as_record()?.get("title"),
+        Some(&Value::test_string("T"))
+    );
+    assert_eq!(run("{key: space}")?, Value::test_nothing());
+    let back = run("{key: space} {key: j} {key: space}")?;
+    assert_eq!(
+        back.as_record()?.get("markdown"),
+        Some(&Value::test_string("b"))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_panel_built_inside_a_child_docks_too() -> Result<(), ShellError> {
+    let out = eval("(gui row [(gui label hi | gui panel x)] | gui debug).panel.markdown")?;
+    assert_eq!(out, Value::test_string("x"));
+    Ok(())
+}
+
+#[test]
+fn a_badly_shaped_panel_is_an_error() -> Result<(), ShellError> {
+    let out = eval(
+        "(gui label hi
+          | gui bind x {|| {action: update, panel: 'hi'} }
+          | gui debug --events [{key: x}]).notices.message.0",
+    )?;
+    assert_eq!(
+        out,
+        Value::test_string("panel is {title?: string, markdown: string}")
+    );
+    Ok(())
+}

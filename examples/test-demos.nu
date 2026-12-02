@@ -80,6 +80,55 @@ def "test regex" [] {
     assert equal ('x1 y22' | demo regex --events $typed) '\d+\b'
 }
 
+# The index of the first instruction of `target` whose text matches `pattern`.
+def ir-index [target: any, pattern: string] {
+    view ir --json $target | from json | get formatted_instructions
+    | enumerate | where item =~ $pattern | get 0.index
+}
+
+def ir-sample [x: int] { $x * 2 }
+
+def "test ir" [] {
+    let hello = { if ($env.HELLO? | is-not-empty) { 'hi' } else { 'bye' } }
+    let branch = ir-index $hello '^branch-if'
+    let target = view ir --json $hello | from json | get ir_block.instructions | get $branch | get BranchIf.index
+    let jumped = demo ir $hello --events [{select: insts, index: $branch} {key: ']'}]
+    assert equal $jumped.index $target
+    # Enter or a double-click on a row follows too.
+    assert equal (demo ir $hello --events [{select: insts, index: $branch} {submit: insts}] | get index) $target
+    # [ goes back to where the jump left, wherever j moved to since.
+    let back = demo ir $hello --events [{select: insts, index: $branch} {key: ']'} {key: j} {key: '['}]
+    assert equal $back.index $branch
+    let goto = [{key: g} {change: goto, value: '2'} {submit: goto}]
+    assert equal (demo ir $hello --events $goto | get index) 2
+    assert equal (demo ir $hello --events ($goto | append {key: '['}) | get index) 0
+    assert equal (demo ir $hello --events [{change: goto, value: '999'} {submit: goto}] | get index) 0
+    # j and k stop at the ends. The inspector is docked from the start: Space
+    # hides it, j moves the highlight, and Space brings it back for the row
+    # highlighted, which j then moves it along with, all without a failing hook.
+    let keys = [k space j j space j] | each {|k| {key: $k} }
+    assert equal (demo ir $hello --events $keys | get index) 3
+
+    # A closure literal leads into its block; a call to a built-in leads nowhere.
+    let outer = { [1] | each {|x| $x } }
+    let literal = ir-index $outer 'closure\('
+    let inner = demo ir $outer --events [{select: insts, index: $literal} {key: ']'}]
+    assert not equal $inner.block (view ir --json $outer | from json | get block_id)
+    assert equal $inner.index 0
+    let out = demo ir $outer --events [{select: insts, index: $literal} {key: ']'} {key: '['}]
+    assert equal $out.index $literal
+    let call = ir-index $outer '^call'
+    assert equal (demo ir $outer --events [{select: insts, index: $call} {key: ']'}] | get index) $call
+
+    # A call to a custom command leads into its body, also given by name.
+    let first = view ir --json ir-sample | from json | get formatted_instructions.0
+    let first = $first | str replace --regex '\s+' ' '
+    let sample = { ir-sample 3 }
+    let called = demo ir $sample --events [{select: insts, index: (ir-index $sample '^call')} {key: ']'}]
+    assert equal $called.instruction $first
+    assert equal (demo ir ir-sample --events [] | get instruction) $first
+}
+
 def "test disk" [] {
     let dir = scratch
     mkdir ($dir | path join big)
@@ -195,7 +244,7 @@ def "test dashboard" [] {
 }
 
 def main [] {
-    let tests = [confirm pick convert env regex disk timer git todo rename theme dashboard]
+    let tests = [confirm pick convert env regex ir disk timer git todo rename theme dashboard]
     mut failed = []
     for name in $tests {
         let started = date now
@@ -206,6 +255,7 @@ def main [] {
                 convert => { test convert }
                 env => { test env }
                 regex => { test regex }
+                ir => { test ir }
                 disk => { test disk }
                 timer => { test timer }
                 git => { test git }
