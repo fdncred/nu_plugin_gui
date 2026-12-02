@@ -25,7 +25,7 @@ use futures::StreamExt;
 use futures::channel::mpsc::UnboundedReceiver;
 use gpui::component::{Theme, ThemeMode};
 use gpui::{
-    ActivationPolicy, AnyWindowHandle, App, AppContext, Global, QuitMode, SharedString,
+    ActivationPolicy, AnyWindowHandle, App, AppContext, Global, Hsla, QuitMode, SharedString,
     TitlebarOptions, WeakEntity, WindowBounds, WindowOptions, px, size,
 };
 
@@ -207,6 +207,15 @@ fn mono_font_size(font_size: f32) -> f32 {
     font_size * 13.0 / 16.0
 }
 
+/// The background of a selected table row or list item: the window's
+/// `background` with the theme's `blue` over it, stronger in a dark theme,
+/// where the same share of blue shows less. gpui-component's own was a 20%
+/// wash of pale blue in light and of dark blue in dark, too faint to find the
+/// row by.
+fn selected_row(background: Hsla, blue: Hsla, dark: bool) -> Hsla {
+    background.blend(blue.opacity(if dark { 0.4 } else { 0.25 }))
+}
+
 /// Draw every window in the theme, font size and fonts of `settings`. The
 /// theme is the app's, so all open windows take them.
 fn apply_theme(settings: &WindowSettings, cx: &mut App) {
@@ -226,16 +235,37 @@ fn apply_theme(settings: &WindowSettings, cx: &mut App) {
         theme.mono_font_size = px(mono_font_size(font_size));
         theme.font_family = settings.font.clone().map_or(text, SharedString::from);
         theme.mono_font_family = settings.mono_font.clone().map_or(mono, SharedString::from);
+        let selected = selected_row(theme.background, theme.blue, mode.is_dark());
+        theme.table_active = selected;
+        theme.list_active = selected;
     });
 }
 
 #[cfg(test)]
 mod tests {
-    use super::mono_font_size;
+    use gpui::{Hsla, rgb};
+
+    use super::{mono_font_size, selected_row};
 
     #[test]
     fn monospace_text_follows_the_font_size() {
         assert_eq!(mono_font_size(16.0), 13.0, "gpui-component's own size");
         assert_eq!(mono_font_size(32.0), 26.0);
+    }
+
+    #[test]
+    fn a_selected_row_stands_out_in_both_themes() {
+        // gpui-component's default backgrounds and blues: white with
+        // blue-600, and neutral-950 with blue-400.
+        let themes = [(0xffffff, 0x2563eb, false), (0x0a0a0a, 0x60a5fa, true)];
+        for (background, blue, dark) in themes {
+            let background: Hsla = rgb(background).into();
+            let selected = selected_row(background, rgb(blue).into(), dark);
+            assert_eq!(selected.a, 1.0, "opaque, so rows under it don't show");
+            assert!(
+                (selected.l - background.l).abs() > 0.1,
+                "dark: {dark}, {selected:?} is too close to {background:?}"
+            );
+        }
     }
 }

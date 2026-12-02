@@ -7,6 +7,7 @@ use nu_protocol::shell_error::generic::GenericError;
 use nu_protocol::{CustomValue, PipelineData, Record, ShellError, Span, Type, Value};
 use serde::{Deserialize, Serialize};
 
+use super::hooks::MarkdownPage;
 use super::widget::{Kind, Widget};
 
 /// Type name of the custom value, as `describe` shows it.
@@ -46,6 +47,10 @@ pub struct GuiApp {
     pub path_columns: Vec<String>,
     #[serde(default)]
     pub binds: Vec<Bind>,
+    /// What the panel docked on the right shows when the window opens, from
+    /// `gui panel`. Hooks change it from then on.
+    #[serde(default)]
+    pub panel: Option<MarkdownPage>,
 }
 
 impl Default for GuiApp {
@@ -61,6 +66,7 @@ impl GuiApp {
             data: Value::nothing(Span::unknown()),
             path_columns: Vec::new(),
             binds: Vec::new(),
+            panel: None,
         }
     }
 
@@ -209,7 +215,7 @@ impl GuiApp {
     ///
     /// Data piped into a child (`(ls | gui table)`) is bound to that child's
     /// root widgets that have no data or source of their own. Binds from
-    /// children move up to the parent app.
+    /// children move up to the parent app, and so does a child's panel.
     pub fn adopt_children(
         &mut self,
         children: Vec<GuiApp>,
@@ -283,6 +289,9 @@ impl GuiApp {
                 }
             }
             self.binds.extend(child.binds);
+            if child.panel.is_some() {
+                self.panel = child.panel;
+            }
             out.extend(widgets);
         }
         Ok(out)

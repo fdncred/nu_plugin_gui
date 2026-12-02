@@ -15,7 +15,7 @@ use nu_protocol::engine::Closure;
 use nu_protocol::{Config, Record, Span, Value};
 
 use super::app::GuiApp;
-use super::hooks::{self, Level, Notice, Outcome, Update};
+use super::hooks::{self, Level, MarkdownPage, Notice, Outcome, Update};
 use super::ls_colors::FileColors;
 use super::text;
 use super::theme::ThemeChoice;
@@ -70,10 +70,13 @@ impl Event {
 /// Something the driver has to do for the session.
 #[derive(Debug, Clone)]
 pub enum Effect {
-    /// Run a hook with `input` as `$in`; give its result to [`Session::hook_done`].
+    /// Run a hook; give its result to [`Session::hook_done`]. Its input is
+    /// the state record with this `event`, built by
+    /// [`Session::state_record`] just before it runs, so a hook sees what
+    /// the hooks before it changed.
     Hook {
         closure: Closure,
-        input: Value,
+        event: Value,
     },
     /// Run a widget's source closure; give the result to [`Session::source_done`].
     Source {
@@ -83,6 +86,9 @@ pub enum Effect {
         input: Value,
     },
     Notify(Notice),
+    /// Give this widget keyboard focus.
+    Focus(String),
+    Dialog(MarkdownPage),
     Title(String),
     /// Draw the window in this theme.
     Theme(ThemeChoice),
@@ -163,6 +169,18 @@ pub struct Session {
     finish: Option<Finish>,
     /// Notices shown so far, for `gui debug`.
     pub notices: Vec<Notice>,
+    /// Dialogs opened so far, for `gui debug`.
+    pub dialogs: Vec<MarkdownPage>,
+    /// The page a hook docked on the right, while it is open, and a count
+    /// that tells the window it changed.
+    panel: Option<MarkdownPage>,
+    panel_revision: u64,
+    /// The record hooks keep their own state in, as `vars`.
+    vars: Record,
+    /// The line each preview was last asked to show, and a count that
+    /// tells a new request from an old one.
+    scrolls: HashMap<String, (usize, u64)>,
+    scroll_requests: u64,
     /// The theme a hook last asked for, for `gui debug`.
     theme: Option<ThemeChoice>,
     /// `LS_COLORS` for the file names in tables, lists and directory trees;
@@ -185,6 +203,7 @@ impl Session {
             .into_iter()
             .find(|w| w.focus)
             .map(|w| w.id.clone());
+        let panel = app.panel.clone();
         Self {
             app,
             data,
@@ -204,6 +223,12 @@ impl Session {
             last_selectable: None,
             finish: None,
             notices: Vec::new(),
+            dialogs: Vec::new(),
+            panel,
+            panel_revision: 0,
+            vars: Record::new(),
+            scrolls: HashMap::new(),
+            scroll_requests: 0,
             theme: None,
             file_colors: None,
             type_colors: Arc::default(),
@@ -286,6 +311,12 @@ impl Session {
 
     pub fn value_revision(&self, id: &str) -> u64 {
         self.value_revisions.get(id).copied().unwrap_or(0)
+    }
+
+    /// The line a hook last asked preview `id` to show, counted from 1,
+    /// and the number of that request.
+    pub fn scroll(&self, id: &str) -> Option<(usize, u64)> {
+        self.scrolls.get(id).copied()
     }
 
     /// Selected page of the tab bar `first_tab` starts.
@@ -504,8 +535,21 @@ impl Session {
         })
     }
 
+    /// The page docked on the right, if one is open, and a count that
+    /// changes each time a hook sets or closes it.
+    pub fn panel(&self) -> Option<(&MarkdownPage, u64)> {
+        self.panel.as_ref().map(|p| (p, self.panel_revision))
+    }
+
+    /// Show `page` in the docked panel, or close the panel.
+    pub fn set_panel(&mut self, page: Option<MarkdownPage>) {
+        self.panel = page;
+        self.panel_revision += 1;
+    }
+
     /// The state record hooks receive and `gui run` returns:
-    /// `{action, event, focused, selected, page, values, title}`.
+    /// `{action, event, focused, selected, page, values, vars, panel, title}`,
+    /// with `panel` only while one is open.
     pub fn state_record(&self, event: Option<Value>) -> Value {
         let span = Span::unknown();
         let mut rec = Record::new();
@@ -546,6 +590,10 @@ impl Session {
             }
         }
         rec.push("values", Value::record(values, span));
+        rec.push("vars", Value::record(self.vars.clone(), span));
+        if let Some(panel) = &self.panel {
+            rec.push("panel", panel.to_value(span));
+        }
         if let Some(title) = &self.title {
             rec.push("title", Value::string(title.clone(), span));
         }
@@ -704,7 +752,7 @@ impl Session {
                 self.finish = Some(Finish::Quit);
                 vec![Effect::Close]
             }
-            Outcome::Update(update) => self.apply_update(update),
+            Outcome::Update(update) => self.apply_update(*update),
             Outcome::Error(message) => {
                 let notice = Notice {
                     message,
@@ -753,13 +801,10 @@ impl Session {
         value: Value,
     ) -> Vec<Effect> {
         match hook {
-            Some(closure) => {
-                let event = hooks::event_record(id, kind, value, Span::unknown());
-                vec![Effect::Hook {
-                    closure,
-                    input: self.state_record(Some(event)),
-                }]
-            }
+            Some(closure) => vec![Effect::Hook {
+                closure,
+                event: hooks::event_record(id, kind, value, Span::unknown()),
+            }],
             None => Vec::new(),
         }
     }
@@ -834,6 +879,25 @@ impl Session {
         for (id, value) in update.values {
             effects.extend(self.set_value(&id, value));
         }
+        for (id, row) in update.select {
+            effects.extend(self.select(&id, row));
+        }
+        for (id, line) in update.scroll {
+            effects.extend(self.scroll_to(&id, line));
+        }
+        if let Some(id) = update.focus {
+            effects.extend(self.focus(&id));
+        }
+        for (name, value) in update.vars {
+            self.vars.insert(name, value);
+        }
+        if let Some(dialog) = update.dialog {
+            self.dialogs.push(dialog.clone());
+            effects.push(Effect::Dialog(dialog));
+        }
+        if let Some(panel) = update.panel {
+            self.set_panel(panel);
+        }
         if let Some(theme) = update.theme {
             self.theme = Some(theme);
             effects.push(Effect::Theme(theme));
@@ -853,12 +917,7 @@ impl Session {
     /// widget; see the `{action: update}` docs in README.md.
     fn set_value(&mut self, id: &str, value: Value) -> Vec<Effect> {
         let Some(w) = self.widget(id).cloned() else {
-            let notice = Notice {
-                message: format!("update: no widget has the id '{id}'"),
-                level: Level::Warning,
-            };
-            self.notices.push(notice.clone());
-            return vec![Effect::Notify(notice)];
+            return self.warn(format!("update: no widget has the id '{id}'"));
         };
         let span = Span::unknown();
         let mut effects = Vec::new();
@@ -900,9 +959,7 @@ impl Session {
                     Value::Nothing { .. } => None,
                     other => rows.iter().position(|r| r == other),
                 };
-                let index = index.filter(|i| *i < rows.len());
-                self.selection.entry(id.into()).or_default().highlight = index;
-                effects.extend(self.highlight_changed(id));
+                effects.extend(self.set_highlight(id, index));
             }
             Kind::Tab { .. } => {
                 if value.as_bool().unwrap_or(false) {
@@ -938,6 +995,71 @@ impl Session {
         *self.value_revisions.entry(id.into()).or_insert(0) += 1;
         *self.revisions.entry(id.into()).or_insert(0) += 1;
         effects
+    }
+
+    /// Highlight row `row` of a table, list, select or radio for a hook,
+    /// and scroll it into view. The widget's `--on-select` or `--on-change`
+    /// hook runs even when the row is the one already highlighted, since the
+    /// same update may have given the widget new rows.
+    fn select(&mut self, id: &str, row: Option<usize>) -> Vec<Effect> {
+        let Some(w) = self.widget(id) else {
+            return self.warn(format!("select: no widget has the id '{id}'"));
+        };
+        if !matches!(
+            w.kind,
+            Kind::Table(_) | Kind::List(_) | Kind::Select(_) | Kind::Radio(_)
+        ) {
+            return self.warn(format!(
+                "select: '{id}' is a {}, not a table, list, select or radio",
+                w.kind.type_name()
+            ));
+        }
+        let effects = self.set_highlight(id, row);
+        *self.value_revisions.entry(id.into()).or_insert(0) += 1;
+        effects
+    }
+
+    /// Highlight `row` of a selectable widget, or nothing when it's past the
+    /// last row, and update what follows it.
+    fn set_highlight(&mut self, id: &str, row: Option<usize>) -> Vec<Effect> {
+        let len = self.rows(id).len();
+        self.selection.entry(id.into()).or_default().highlight = row.filter(|r| *r < len);
+        self.highlight_changed(id)
+    }
+
+    /// Ask preview `id` to show `line`, counted from 1.
+    fn scroll_to(&mut self, id: &str, line: usize) -> Vec<Effect> {
+        match self.widget(id).map(|w| &w.kind) {
+            Some(Kind::Preview { .. }) => {
+                self.scroll_requests += 1;
+                self.scrolls.insert(id.into(), (line, self.scroll_requests));
+                Vec::new()
+            }
+            Some(kind) => {
+                let kind = kind.type_name();
+                self.warn(format!("scroll: '{id}' is a {kind}, not a preview"))
+            }
+            None => self.warn(format!("scroll: no widget has the id '{id}'")),
+        }
+    }
+
+    /// Give widget `id` keyboard focus.
+    fn focus(&mut self, id: &str) -> Vec<Effect> {
+        if self.widget(id).is_none() {
+            return self.warn(format!("focus: no widget has the id '{id}'"));
+        }
+        self.focused = Some(id.into());
+        vec![Effect::Focus(id.into())]
+    }
+
+    /// A warning toast about a hook's update.
+    fn warn(&mut self, message: String) -> Vec<Effect> {
+        let notice = Notice {
+            message,
+            level: Level::Warning,
+        };
+        self.notices.push(notice.clone());
+        vec![Effect::Notify(notice)]
     }
 
     fn widget_mut(&mut self, id: &str) -> Option<&mut Widget> {

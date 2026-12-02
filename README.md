@@ -89,6 +89,7 @@ The terminal has to show kitty graphics, as kitty, Ghostty, WezTerm, iTerm2 and 
 | `gui debug` | Runs without a window and replays `--events` |
 | `gui bind` | A key chord that runs a hook |
 | `gui menu` | A menu bar with submenus and shortcut keys |
+| `gui panel` | Markdown docked on the right when the window opens, which hooks can replace or close |
 | `gui row`, `gui column` | Children side by side, or top to bottom. `--scroll` makes a column scroll |
 | `gui split` | Resizable panes |
 | `gui tab` | A page of a tab bar. Tabs next to each other share one bar |
@@ -139,9 +140,20 @@ Buttons, `--on-change`, `--on-select`, `--on-submit`, `gui bind`, menu items and
 | nothing | No change |
 | `{action: submit, selected?: any}` | Closes the window. `gui run` returns that `selected`, or the current selection |
 | `{action: quit}` | Closes the window |
-| `{action: update, values?: {id: value}, data?: any, title?: string, theme?: light\|dark\|system}` | Sets widget values, replaces the pipeline data, retitles the window, switches the theme |
-| `{action: notify, message: string, level?: info\|success\|warning\|error}` | Shows a toast. It can carry `values`, `data`, `title` and `theme` too |
+| `{action: update, values?: {id: value}, data?: any, title?: string, theme?: light\|dark\|system}` | Sets widget values, replaces the pipeline data, retitles the window, switches the theme. It can also carry the fields in the next table |
+| `{action: notify, message: string, level?: info\|success\|warning\|error}` | Shows a toast. It can carry every field `update` takes |
 | anything else | Replaces the pipeline data, so every widget showing it redraws |
+
+| Update field | Effect |
+| --- | --- |
+| `select: {id: index}` | Highlights that row of a table or list, or that item of a select or radio, and scrolls it into view. `null` clears a table's or list's highlight. The widget's `--on-select` hook runs as if you had picked it |
+| `scroll: {id: line}` | Scrolls a preview so that line, counted from 1, is in the middle, or at the top when the preview wraps lines (no `--line-numbers`) |
+| `focus: id` | Moves the keyboard focus to that widget |
+| `dialog: {title?: string, markdown: string}` | Opens a dialog showing the Markdown. Esc or its close button shuts it |
+| `panel: {title?: string, markdown: string}` | Docks the Markdown on the right of the window, or replaces what the panel shows. Keys still go to the GUI, so a hook can keep it up to date. `null` or its close button closes it. `gui panel` opens the window with one |
+| `vars: {name: value}` | Keeps values for later hooks, which find them in the state record's `vars`. Names not given stay as they were |
+
+Hooks run one at a time, in the order they fired. Each one gets the state as it is when it starts, so it sees what the hooks before it did, even when keys come faster than hooks finish.
 
 A hook that fails shows its error in a red toast, and the window stays open. A hook started by a click, Enter or a double-click, a key bind, a menu item or a check box that runs longer than 0.3 seconds puts a "Working…" popup over the window until it returns, which also keeps clicks from queueing more hooks behind it. Hooks that run as you type, drag a slider or move through rows, and `--refresh` hooks, run without it.
 
@@ -165,6 +177,8 @@ Hooks get this record and `gui run` returns it:
 | `selected` | What was submitted, or the selection of the table, tree, list, select or radio used last |
 | `page` | The page of the first tab bar, if there is one |
 | `values` | Each widget's value by id |
+| `vars` | What hooks kept with `vars` |
+| `panel` | `{title, markdown}` of the docked panel, while one is open |
 | `title` | The window title a hook set |
 
 | Widget | Value |
@@ -182,7 +196,7 @@ Hooks get this record and `gui run` returns it:
 
 Enter in a one-line textbox submits the window with its text. So does a double-click or Enter on a table or list row, which submits the ticked rows with `--multi`, or the highlighted row when none are ticked. An `--on-submit` hook replaces all of that.
 
-Ticking a box also highlights its row, so one click runs `--on-select` twice. The first run has `event.kind` set to `check`, an up-to-date `checked`, and the old highlighted row in `row`.
+Ticking a box also highlights its row, so one click runs `--on-select` twice. The first run has `event.kind` set to `check`, and its `event.value` has the up-to-date `checked` and the row highlighted before the click.
 
 ## Colors
 
@@ -265,6 +279,7 @@ These fill in what you haven't picked in the settings. `gui run --theme`, `--fon
 | `demo convert 1.5 GiB` | A file size in every unit, as you type |
 | `demo env` | Environment variables, filtered, each value opened as a tree (records like `config` key by key) with the part you pick shown whole and closures as code |
 | `open --raw Cargo.toml \| demo regex` | `explore regex` rebuilt: matches and capture groups lit as you type, a quick reference, and the pattern returned |
+| `demo ir { if true { 'yes' } }` | `explore ir` rebuilt: a table of compiled code beside its source, colored as Nushell code, which scrolls to the highlighted instruction's span. `]` follows a call, closure or branch, `[` comes back, `g` jumps to an index. An inspector of every field, docked on the right, follows the highlight, and Space hides it or brings it back |
 | `demo disk ~/Downloads` | What takes up a folder, as a chart and a table you can walk into |
 | `demo timer 25` | A countdown with Start, Stop and Reset, and a toast at zero |
 | `demo git` | Stage and unstage files with their diffs beside them |

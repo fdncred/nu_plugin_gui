@@ -7,7 +7,7 @@
 //! events flow back as session [`Event`]s.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -15,13 +15,12 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use futures::channel::oneshot;
-use gpui::base::actions::Confirm;
+use gpui::base::actions::{Cancel, Confirm};
 use gpui::base::{ScrollBounce, Tree as TreeView, TreeEvent};
 use gpui::component::button::{Button, ButtonVariants as _};
 use gpui::component::chart::{AreaChart, BarChart, LineChart, PieChart};
 use gpui::component::checkbox::Checkbox;
 use gpui::component::form::{field, v_form};
-use gpui::component::group_box::{GroupBox, GroupBoxVariants as _};
 use gpui::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui::component::list::{List, ListEvent, ListItem, ListState};
 use gpui::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
@@ -47,13 +46,13 @@ use gpui::component::{
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Font, FontStyle, FontWeight,
-    HighlightStyle, Hsla, InteractiveElement, IntoElement, KeyDownEvent, KeybindingKeystroke,
-    Keystroke, ListAlignment, ListHorizontalSizingBehavior, ListState as LinesState,
-    MouseDownEvent, ObjectFit, ParentElement, Pixels, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, StyleRefinement, Styled, StyledImage as _, StyledText,
-    Subscription, Task, TextRun, UniformListScrollHandle, Window, canvas, div, img, list, px,
-    relative, uniform_list,
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable as _, Font,
+    FontStyle, FontWeight, HighlightStyle, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
+    KeybindingKeystroke, Keystroke, ListAlignment, ListHorizontalSizingBehavior, ListOffset,
+    ListState as LinesState, MouseDownEvent, ObjectFit, ParentElement, Pixels, Render,
+    ScrollHandle, ScrollStrategy, SharedString, StatefulInteractiveElement as _, StyleRefinement,
+    Styled, StyledImage as _, StyledText, Subscription, Task, TextRun, UniformListScrollHandle,
+    Window, canvas, div, img, list, px, relative, uniform_list,
 };
 use nu_protocol::{Span, Value};
 use unicode_width::UnicodeWidthStr as _;
@@ -61,7 +60,7 @@ use unicode_width::UnicodeWidthStr as _;
 use super::controls::{ItemsDelegate, OnCheck, Rows, RowsDelegate};
 use super::style;
 use crate::model::Session;
-use crate::model::hooks::{self, Level};
+use crate::model::hooks::{self, Level, MarkdownPage};
 use crate::model::inspect::{self, EventLog};
 use crate::model::ls_colors::NameStyles;
 use crate::model::paint::{Painted, Spans, Style as TermStyle};
@@ -77,7 +76,7 @@ use crate::runtime::{CallError, CallRequest, Launch, WindowSettings};
 
 mod inspector;
 
-use inspector::{Inspector, TOGGLE_KEY};
+use inspector::{Inspector, TOGGLE_KEY, docked_width};
 
 /// Key context of the window, for key bindings.
 const KEY_CONTEXT: &str = "NuGui";
@@ -328,6 +327,13 @@ enum Pending {
     },
 }
 
+/// A hook waiting its turn: its input is built from `event` when it starts.
+struct QueuedHook {
+    closure: nu_protocol::engine::Closure,
+    event: Value,
+    pending: Pending,
+}
+
 /// What a session revision and theme a [`PaintedText`] was made for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PaintKey {
@@ -450,6 +456,8 @@ struct PreviewControl {
     wrapped: LinesState,
     /// A Markdown file's page, made the first time one shows.
     markdown: Option<Entity<TextViewState>>,
+    /// The number of the last scroll request from a hook carried out.
+    scrolled: u64,
 }
 
 impl PreviewControl {
@@ -494,8 +502,15 @@ pub struct GuiWindow {
     /// another file stops waiting for the old one.
     painted: HashMap<String, PaintedText>,
     painting: HashMap<String, Task<()>>,
-    /// Hooks the user started that haven't finished. The busy popup shows
-    /// once one has run for [`BUSY_DELAY`].
+    /// Hooks waiting for the one running to finish. Hooks run one at a
+    /// time, and each gets the state record as the hooks before it left it.
+    hook_queue: VecDeque<QueuedHook>,
+    /// A hook is running on the call thread.
+    hook_running: bool,
+    /// The docked page a hook opened, and the session's count it shows.
+    panel_page: Option<(u64, Entity<TextViewState>)>,
+    /// Hooks the user started that haven't finished, queued ones included.
+    /// The busy popup shows once one has run for [`BUSY_DELAY`].
     hooks_running: HookCount,
     busy: bool,
     busy_timer: Option<Task<()>>,
@@ -549,6 +564,9 @@ impl GuiWindow {
             list_clicks: 0,
             painted: HashMap::new(),
             painting: HashMap::new(),
+            hook_queue: VecDeque::new(),
+            hook_running: false,
+            panel_page: None,
             hooks_running: HookCount::default(),
             busy: false,
             busy_timer: None,
@@ -629,11 +647,7 @@ impl GuiWindow {
         // Keys reach the window's handler only with focus inside it.
         window.focus(&this.focus, cx);
         if let Some(id) = this.session.focused.clone() {
-            match this.controls.get(&id).map(|s| &s.control) {
-                Some(Control::Input(state)) => state.update(cx, |s, cx| s.focus(window, cx)),
-                Some(Control::Textarea(state)) => state.update(cx, |s, cx| s.focus(window, cx)),
-                _ => {}
-            }
+            this.focus_widget(&id, window, cx);
         }
         this.run_effects(start, false, window, cx);
         this
@@ -682,15 +696,18 @@ impl GuiWindow {
         self.changes += 1;
         for effect in effects {
             match effect {
-                Effect::Hook { closure, input } => {
-                    let (widget, kind) = hooks::event_of(&input).unwrap_or(("", "hook"));
+                Effect::Hook { closure, event } => {
+                    let (widget, kind) = hooks::event_of(&event).unwrap_or(("", "hook"));
                     let (widget, kind) = (widget.to_string(), kind.to_string());
-                    if kind != REFRESH {
-                        self.events
-                            .push(Some(&widget), format!("{kind} hook started"));
+                    if busy {
+                        self.hook_started(cx);
                     }
-                    let pending = Pending::Hook { busy, widget, kind };
-                    self.eval(closure, input, pending, window, cx)
+                    self.hook_queue.push_back(QueuedHook {
+                        closure,
+                        event,
+                        pending: Pending::Hook { busy, widget, kind },
+                    });
+                    self.next_hook(window, cx);
                 }
                 Effect::Source {
                     id,
@@ -721,6 +738,14 @@ impl GuiWindow {
                     };
                     window.push_notification(note, cx);
                 }
+                Effect::Focus(id) => {
+                    self.events.push(Some(&id), "focused by a hook".into());
+                    self.focus_widget(&id, window, cx);
+                }
+                Effect::Dialog(dialog) => {
+                    self.events.push(None, "dialog opened".into());
+                    self.open_dialog(dialog, window, cx);
+                }
                 Effect::Title(title) => {
                     self.events.push(None, format!("title set to {title:?}"));
                     window.set_window_title(&title)
@@ -732,6 +757,31 @@ impl GuiWindow {
                 Effect::Close => self.finish(window, cx),
             }
         }
+    }
+
+    /// Start the next queued hook, unless one is running. Its state record
+    /// is built now, so it sees what the hooks before it did.
+    fn next_hook(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.hook_running || self.session.is_finished() {
+            return;
+        }
+        let Some(QueuedHook {
+            closure,
+            event,
+            pending,
+        }) = self.hook_queue.pop_front()
+        else {
+            return;
+        };
+        if let Pending::Hook { widget, kind, .. } = &pending
+            && kind != REFRESH
+        {
+            self.events
+                .push(Some(widget), format!("{kind} hook started"));
+        }
+        self.hook_running = true;
+        let input = self.session.state_record(Some(event));
+        self.eval(closure, input, pending, window, cx);
     }
 
     /// Ask the `gui run` call thread to evaluate a closure, and feed the
@@ -754,10 +804,13 @@ impl GuiWindow {
             })
             .is_err()
         {
+            if let Pending::Hook { busy, .. } = pending {
+                self.hook_running = false;
+                if busy {
+                    self.hook_finished();
+                }
+            }
             return;
-        }
-        if let Pending::Hook { busy: true, .. } = pending {
-            self.hook_started(cx);
         }
         let started = Instant::now();
         cx.spawn_in(window, async move |this, cx| {
@@ -776,13 +829,16 @@ impl GuiWindow {
                         } else {
                             this.events.push(Some(&widget), text);
                         }
+                        this.hook_running = false;
                         let effects = this.session.apply_outcome(outcome);
-                        // A hook it leads to starts before this one counts
-                        // as finished, so the busy popup stays up between.
+                        // A hook it leads to is counted before this one
+                        // counts as finished, so the busy popup stays up
+                        // between.
                         this.run_effects(effects, busy, window, cx);
                         if busy {
                             this.hook_finished();
                         }
+                        this.next_hook(window, cx);
                     }
                     Pending::Source { id, generation } => {
                         let text = inspect::describe_source(&result, started.elapsed());
@@ -830,6 +886,18 @@ impl GuiWindow {
     fn finish(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
         self.send_done();
         window.remove_window();
+    }
+
+    /// Escape on a focused table or list, which would take it to clear its
+    /// highlight: a bind of `escape` gets it, or else the window closes, as
+    /// Escape does over every other widget.
+    fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let bound = self
+            .chords
+            .iter()
+            .find(|(_, c)| crate::model::session::normalize_chord(c) == "escape")
+            .map(|(_, c)| c.clone());
+        self.dispatch(bound.map_or(Event::Close, Event::Key), window, cx);
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -991,6 +1059,113 @@ impl GuiWindow {
                 .child(settings_panel(&view, cx)),
             None => dialog,
         });
+    }
+
+    /// Give widget `id` keyboard focus, for `--focus` and a hook's `focus`.
+    fn focus_widget(&self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let handle = match self.controls.get(id).map(|s| &s.control) {
+            Some(Control::Input(state)) => return state.update(cx, |s, cx| s.focus(window, cx)),
+            Some(Control::Textarea(state)) => {
+                return state.update(cx, |s, cx| s.focus(window, cx));
+            }
+            Some(Control::Table(state)) => state.focus_handle(cx),
+            Some(Control::List(state)) => state.focus_handle(cx),
+            Some(Control::Select(state)) => state.focus_handle(cx),
+            _ => return,
+        };
+        window.focus(&handle, cx);
+    }
+
+    /// Open a hook's dialog, in place of one a hook opened before.
+    fn open_dialog(&mut self, dialog: MarkdownPage, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            window.close_dialog(cx);
+        }
+        let page = cx.new(|cx| TextViewState::markdown(&dialog.markdown, cx));
+        let title = dialog.title.map(SharedString::from);
+        let height = window.viewport_size().height * 0.6;
+        window.open_dialog(cx, move |d, _window, _cx| {
+            let d = match &title {
+                Some(title) => d.title(title.clone()),
+                None => d,
+            };
+            d.w(px(640.)).child(
+                div().h(height).child(
+                    TextView::new(&page)
+                        .selectable(true)
+                        .scrollable(true)
+                        .size_full(),
+                ),
+            )
+        });
+    }
+
+    /// The page a hook docked on the right, left of where the inspector
+    /// docks. It takes no focus, so keys still go to the GUI.
+    fn hook_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let Some((page, revision)) = self.session.panel() else {
+            self.panel_page = None;
+            return None;
+        };
+        // A new view for new text starts at its top, where kept scrolling
+        // could leave a short page out of view.
+        let view = match &self.panel_page {
+            Some((shown, view)) if *shown == revision => view.clone(),
+            _ => {
+                let view = cx.new(|cx| TextViewState::markdown(&page.markdown, cx));
+                self.panel_page = Some((revision, view.clone()));
+                view
+            }
+        };
+        let theme = cx.theme().clone();
+        let this = cx.weak_entity();
+        let header = h_flex()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .font_semibold()
+                    .children(page.title.clone()),
+            )
+            .child(
+                Button::new("gui-panel-close")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Close)
+                    .tooltip("Close")
+                    .on_click(move |_, _, cx| {
+                        let _ = this.update(cx, |this, cx| {
+                            this.session.set_panel(None);
+                            cx.notify();
+                        });
+                    }),
+            );
+        Some(
+            v_flex()
+                .flex_none()
+                .w(docked_width(window))
+                .h_full()
+                .border_l_1()
+                .border_color(theme.border)
+                // The window's own color: inline code is drawn on
+                // `secondary`, which would hide it.
+                .bg(theme.background)
+                .child(header)
+                .child(
+                    div().flex_1().min_h_0().p_3().child(
+                        TextView::new(&view)
+                            .selectable(true)
+                            .scrollable(true)
+                            .size_full(),
+                    ),
+                )
+                .into_any_element(),
+        )
     }
 
     /// Chords from `gui bind` and menu items, parsed for matching.
@@ -1216,7 +1391,11 @@ impl GuiWindow {
                             match event {
                                 TableEvent::SelectRow(ix) => {
                                     let s = source(*ix, cx);
-                                    this.dispatch(Event::Highlight(wid.clone(), s), window, cx);
+                                    // A row a hook selected comes back as
+                                    // if the user picked it; it's no news.
+                                    if this.session.selection(&wid).highlight != s {
+                                        this.dispatch(Event::Highlight(wid.clone(), s), window, cx);
+                                    }
                                 }
                                 TableEvent::DoubleClickedRow(ix) => {
                                     let s = source(*ix, cx);
@@ -1327,6 +1506,7 @@ impl GuiWindow {
                     numbered: UniformListScrollHandle::new(),
                     wrapped: LinesState::new(0, ListAlignment::Top, px(PREVIEW_OVERDRAW)),
                     markdown: None,
+                    scrolled: 0,
                 }),
                 Kind::Markdown { .. } => {
                     Control::Markdown(cx.new(|cx| TextViewState::markdown("", cx)))
@@ -1448,11 +1628,15 @@ impl GuiWindow {
                         let position = selection
                             .highlight
                             .and_then(|h| t.delegate().position_of(h));
-                        if let Some(p) = position
-                            && t.selected_row() != Some(p)
-                        {
-                            t.set_selected_row(p, cx);
-                            t.scroll_to_row(p, cx);
+                        if t.selected_row() != position {
+                            match position {
+                                Some(p) => {
+                                    t.set_selected_row(p, cx);
+                                    t.scroll_to_row(p, cx);
+                                }
+                                // The ClearSelection this emits is ignored.
+                                None => t.clear_selection(cx),
+                            }
                         }
                     });
                 }
@@ -1476,6 +1660,9 @@ impl GuiWindow {
                             .and_then(|h| l.delegate().position_of(h))
                             .map(IndexPath::new);
                         l.set_selected_index(position, window, cx);
+                        if value_changed {
+                            l.scroll_to_selected_item(window, cx);
+                        }
                         cx.notify();
                     });
                 }
@@ -1643,16 +1830,30 @@ impl GuiWindow {
             }
             Kind::Split { vertical, sizes } => self.render_split(w, *vertical, sizes, window, cx),
             Kind::Tab { .. } => self.render_tabs(std::slice::from_ref(w), window, cx),
-            Kind::Box { title } => GroupBox::new()
-                .title(SharedString::from(title.clone()))
-                .outline()
-                .size_full()
-                .child(v_flex().size_full().gap_2().children(self.render_children(
-                    &w.children,
-                    true,
-                    window,
-                    cx,
-                )))
+            // gpui-component's GroupBox, drawn here: its children sit in a
+            // slot that never grows, so a table or preview inside got no
+            // height.
+            Kind::Box { title } => v_flex()
+                .w_full()
+                .when(w.fills(), |d| d.h_full())
+                .gap_3()
+                .child(
+                    div()
+                        .text_color(theme.muted_foreground)
+                        .line_height(relative(1.25))
+                        .child(SharedString::from(title.clone())),
+                )
+                .child(
+                    v_flex()
+                        .when(w.fills(), |d| d.flex_1().min_h_0())
+                        .p_4()
+                        .gap_2()
+                        .border_1()
+                        .border_color(theme.border)
+                        .rounded(theme.radius)
+                        .text_color(theme.group_box_foreground)
+                        .children(self.render_children(&w.children, true, window, cx)),
+                )
                 .into_any_element(),
             Kind::Form => {
                 let mut form = v_form();
@@ -1761,6 +1962,7 @@ impl GuiWindow {
             Kind::Preview { line_numbers, .. } => {
                 let pending = self.session.resolved(&id).is_some_and(|r| r.pending);
                 let painted = self.paint_preview(&id, cx);
+                self.scroll_preview(&id, painted.line_count());
                 self.text_pane(&id, &painted, *line_numbers, pending, &theme)
             }
             Kind::Log { .. } => {
@@ -1917,6 +2119,10 @@ impl GuiWindow {
                     // wrapper submits the highlighted row, as a double-click does.
                     let wid = id.clone();
                     v_flex()
+                        .capture_action(cx.listener(|this, _: &Cancel, window, cx| {
+                            cx.stop_propagation();
+                            this.escape(window, cx);
+                        }))
                         .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
                             if ev.keystroke.key == "enter" && !ev.keystroke.modifiers.modified() {
                                 cx.stop_propagation();
@@ -1956,6 +2162,10 @@ impl GuiWindow {
                     .capture_action(cx.listener(|this, _: &Confirm, _, _| {
                         this.list_enter = true;
                         this.list_clicks = 0;
+                    }))
+                    .capture_action(cx.listener(|this, _: &Cancel, window, cx| {
+                        cx.stop_propagation();
+                        this.escape(window, cx);
                     }))
                     .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, _, _| {
                         this.list_enter = false;
@@ -2056,6 +2266,16 @@ impl GuiWindow {
         }
     }
 
+    /// The window's width less the panels docked to the right of the GUI.
+    fn gui_width(&self, window: &Window) -> f32 {
+        let docked = [self.session.panel().is_some(), self.inspector.is_some()]
+            .into_iter()
+            .filter(|open| *open)
+            .count();
+        // `as f32` converts the count; it is never more than 2.
+        f32::from(window.viewport_size().width) - docked as f32 * f32::from(docked_width(window))
+    }
+
     fn render_split(
         &mut self,
         w: &Widget,
@@ -2070,11 +2290,10 @@ impl GuiWindow {
             .filter(|c| self.is_inline(c))
             .cloned()
             .collect();
-        let viewport = window.viewport_size();
         let total = if vertical {
-            f32::from(viewport.height) - 80.0
+            f32::from(window.viewport_size().height) - 80.0
         } else {
-            f32::from(viewport.width) - 32.0
+            self.gui_width(window) - 32.0
         };
         let px_sizes = Size::resolve(sizes, children.len(), total.max(200.0));
         let id = SharedString::from(w.id.clone());
@@ -2285,6 +2504,35 @@ impl GuiWindow {
         }
         self.painted.insert(id.to_string(), painted.clone());
         painted
+    }
+
+    /// Carry out a hook's newest request to scroll preview `id`, after
+    /// [`GuiWindow::paint_preview`] has put new text at the top: the line
+    /// goes to the middle of the pane where it can.
+    fn scroll_preview(&mut self, id: &str, lines: usize) {
+        let Some((line, request)) = self.session.scroll(id) else {
+            return;
+        };
+        let Some(Slot {
+            control: Control::Preview(control),
+            ..
+        }) = self.controls.get_mut(id)
+        else {
+            return;
+        };
+        if control.scrolled == request || lines == 0 {
+            return;
+        }
+        control.scrolled = request;
+        let ix = line.min(lines) - 1;
+        control.numbered.scroll_to_item(ix, ScrollStrategy::Center);
+        // Wrapped lines not drawn yet have no height, which would place the
+        // line from wrong offsets; the top is the one place `scroll_to` finds
+        // exactly.
+        control.wrapped.scroll_to(ListOffset {
+            item_ix: ix,
+            offset_in_item: px(0.),
+        });
     }
 
     /// Show `text` as preview `id`'s Markdown page.
@@ -2639,8 +2887,10 @@ impl Render for GuiWindow {
         let menu_bar = self.render_menu_bar(cx);
         let status_bar = self.render_status_bar(cx);
         let overlay = self.inspector_overlay(cx);
+        let hook_panel = self.hook_panel(window, cx);
         let panel = self.inspector_panel(window, cx);
-        // The GUI, with the inspector docked to its right when it is open.
+        // The GUI, with a hook's panel and then the inspector docked to its
+        // right when they are open.
         let gui = v_flex()
             .relative()
             .flex_1()
@@ -2665,6 +2915,7 @@ impl Render for GuiWindow {
             .text_color(theme.foreground)
             .text_size(px(self.settings.font_size))
             .child(gui)
+            .children(hook_panel)
             .children(panel)
             .when(self.busy, |d| d.child(Self::busy_popup(&theme)))
     }

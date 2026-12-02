@@ -11,12 +11,17 @@
 //! - `{action: quit}`: close the window.
 //! - `{action: update, values?: record, data?: any, title?: string}`:
 //!   set widget values by id, replace the shared data, retitle the window.
+//!   It may also carry `select` (highlight rows by index), `scroll` (bring
+//!   a preview's line into view), `focus` (a widget id), `dialog`
+//!   (`{title?, markdown}`), `panel` (the same, docked on the right, or null
+//!   to close it) and `vars` (entries of the hook's own record).
 //! - `{action: notify, message: string, level?: string}`: show a toast.
-//!   It may also carry `values`, `data` and `title`.
+//!   It may also carry everything `update` does.
 //! - anything else replaces the shared data, so every widget showing the
 //!   pipeline's data redraws (the `tui` contract).
 
 use nu_protocol::{Record, Span, Value};
+use serde::{Deserialize, Serialize};
 
 use super::theme::ThemeChoice;
 
@@ -57,6 +62,30 @@ pub struct Notice {
     pub level: Level,
 }
 
+/// Markdown under an optional title, which a hook shows in a dialog or in
+/// the panel docked on the right. `gui panel` stores one in the `gui` value,
+/// so it is serde data too.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MarkdownPage {
+    pub title: Option<String>,
+    pub markdown: String,
+}
+
+impl MarkdownPage {
+    /// `{title, markdown}`, as the state record and `gui debug` show it.
+    pub fn to_value(&self, span: Span) -> Value {
+        let mut rec = Record::new();
+        rec.push(
+            "title",
+            self.title
+                .clone()
+                .map_or_else(|| Value::nothing(span), |t| Value::string(t, span)),
+        );
+        rec.push("markdown", Value::string(self.markdown.clone(), span));
+        Value::record(rec, span)
+    }
+}
+
 /// Changes a hook asked for without closing the window.
 #[derive(Debug, Clone, Default)]
 pub struct Update {
@@ -64,6 +93,17 @@ pub struct Update {
     pub theme: Option<ThemeChoice>,
     /// Widget id and the value to give it.
     pub values: Vec<(String, Value)>,
+    /// Widget id and the row to highlight, or `None` for none.
+    pub select: Vec<(String, Option<usize>)>,
+    /// Preview id and the line to bring into view, counted from 1.
+    pub scroll: Vec<(String, usize)>,
+    /// The widget to give keyboard focus.
+    pub focus: Option<String>,
+    pub dialog: Option<MarkdownPage>,
+    /// The docked panel: `Some(None)` closes it, and `None` leaves it be.
+    pub panel: Option<Option<MarkdownPage>>,
+    /// Entries to set in the record hooks get as `vars`.
+    pub vars: Vec<(String, Value)>,
     /// New shared data.
     pub data: Option<Value>,
     pub title: Option<String>,
@@ -76,7 +116,8 @@ pub enum Outcome {
     Nothing,
     Submit(Option<Value>),
     Quit,
-    Update(Update),
+    /// Boxed: an update is much bigger than the other outcomes.
+    Update(Box<Update>),
     /// The hook failed; the message is shown as an error toast.
     Error(String),
 }
@@ -100,6 +141,30 @@ impl Outcome {
                         "replaced the data with {}",
                         super::text::shape(data)
                     ));
+                }
+                for (id, row) in &update.select {
+                    parts.push(match row {
+                        Some(row) => format!("selected row {row} of {id}"),
+                        None => format!("cleared the selection of {id}"),
+                    });
+                }
+                for (id, line) in &update.scroll {
+                    parts.push(format!("scrolled {id} to line {line}"));
+                }
+                if let Some(id) = &update.focus {
+                    parts.push(format!("focused {id}"));
+                }
+                if !update.vars.is_empty() {
+                    let names: Vec<&str> = update.vars.iter().map(|(k, _)| k.as_str()).collect();
+                    parts.push(format!("set vars {}", names.join(", ")));
+                }
+                if update.dialog.is_some() {
+                    parts.push("opened a dialog".into());
+                }
+                match &update.panel {
+                    Some(Some(_)) => parts.push("docked a panel".into()),
+                    Some(None) => parts.push("closed the panel".into()),
+                    None => {}
                 }
                 if let Some(title) = &update.title {
                     parts.push(format!("retitled the window {title:?}"));
@@ -138,10 +203,10 @@ pub fn interpret(value: Value) -> Outcome {
         return match value {
             Value::Nothing { .. } => Outcome::Nothing,
             Value::Error { error, .. } => Outcome::Error(error.to_string()),
-            other => Outcome::Update(Update {
+            other => Outcome::Update(Box::new(Update {
                 data: Some(other),
                 ..Update::default()
-            }),
+            })),
         };
     };
     let action = val
@@ -152,13 +217,13 @@ pub fn interpret(value: Value) -> Outcome {
         Some("submit") => Outcome::Submit(val.get("selected").cloned()),
         Some("quit") | Some("close") => Outcome::Quit,
         Some("update") | Some("notify") => match update_fields(val) {
-            Ok(update) => Outcome::Update(update),
+            Ok(update) => Outcome::Update(Box::new(update)),
             Err(message) => Outcome::Error(message),
         },
-        _ => Outcome::Update(Update {
+        _ => Outcome::Update(Box::new(Update {
             data: Some(value.clone()),
             ..Update::default()
-        }),
+        })),
     }
 }
 
@@ -166,13 +231,41 @@ pub fn interpret(value: Value) -> Outcome {
 ///
 /// # Errors
 ///
-/// Returns the message to show when `theme` isn't light, dark or system.
+/// Returns the message to show when `theme` isn't light, dark or system,
+/// or when `select`, `scroll`, `focus`, `dialog`, `panel` or `vars` has the
+/// wrong shape.
 fn update_fields(rec: &Record) -> Result<Update, String> {
-    let values = match rec.get("values") {
-        Some(Value::Record { val, .. }) => {
-            val.iter().map(|(id, v)| (id.clone(), v.clone())).collect()
-        }
-        _ => Vec::new(),
+    let values = entries(rec, "values")?;
+    let select = entries(rec, "select")?
+        .into_iter()
+        .map(|(id, v)| match v {
+            Value::Nothing { .. } => Ok((id, None)),
+            v => count(&v, 0)
+                .map(|row| (id.clone(), Some(row)))
+                .ok_or_else(|| format!("select.{id} is a row index or null")),
+        })
+        .collect::<Result<_, _>>()?;
+    let scroll = entries(rec, "scroll")?
+        .into_iter()
+        .map(|(id, v)| {
+            count(&v, 1)
+                .map(|line| (id.clone(), line))
+                .ok_or_else(|| format!("scroll.{id} is a line number from 1"))
+        })
+        .collect::<Result<_, _>>()?;
+    let focus = rec
+        .get("focus")
+        .map(|v| v.as_str().map(String::from))
+        .transpose()
+        .map_err(|_| "focus is a widget id".to_string())?;
+    let dialog = rec
+        .get("dialog")
+        .map(|v| page_of("dialog", v))
+        .transpose()?;
+    let panel = match rec.get("panel") {
+        None => None,
+        Some(Value::Nothing { .. }) => Some(None),
+        Some(v) => Some(Some(page_of("panel", v)?)),
     };
     let notice = rec
         .get("message")
@@ -202,9 +295,54 @@ fn update_fields(rec: &Record) -> Result<Update, String> {
     Ok(Update {
         theme,
         values,
+        select,
+        scroll,
+        focus,
+        dialog,
+        panel,
+        vars: entries(rec, "vars")?,
         data: rec.get("data").cloned(),
         title: rec.get("title").and_then(|t| t.coerce_string().ok()),
         notice,
+    })
+}
+
+/// The entries of the record field `name`, or none when it's missing.
+///
+/// # Errors
+///
+/// Returns the message to show when the field isn't a record.
+fn entries(rec: &Record, name: &str) -> Result<Vec<(String, Value)>, String> {
+    match rec.get(name) {
+        None | Some(Value::Nothing { .. }) => Ok(Vec::new()),
+        Some(Value::Record { val, .. }) => {
+            Ok(val.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        }
+        Some(other) => Err(format!("{name} is a record, not {}", other.get_type())),
+    }
+}
+
+/// `v` as a whole number of at least `min`.
+fn count(v: &Value, min: usize) -> Option<usize> {
+    v.as_int()
+        .ok()
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|n| *n >= min)
+}
+
+/// A hook's `dialog` or `panel` field, named `field`:
+/// `{title?: string, markdown: string}`.
+///
+/// # Errors
+///
+/// Returns the message to show when it isn't such a record.
+fn page_of(field: &str, v: &Value) -> Result<MarkdownPage, String> {
+    let bad = || format!("{field} is {{title?: string, markdown: string}}");
+    let rec = v.as_record().map_err(|_| bad())?;
+    let text = |name: &str| rec.get(name).and_then(|t| t.coerce_string().ok());
+    Ok(MarkdownPage {
+        title: text("title"),
+        markdown: text("markdown").ok_or_else(bad)?,
     })
 }
 
@@ -217,15 +355,14 @@ pub fn event_record(id: &str, kind: &str, value: Value, span: Span) -> Value {
     Value::record(rec, span)
 }
 
-/// The widget id and event kind in a hook's input, as [`event_record`]
-/// wrote them into its state record. The id is empty for a key or a
-/// refresh tick, which no widget fires.
+/// The widget id and event kind in an [`event_record`]. The id is empty
+/// for a key or a refresh tick, which no widget fires.
 ///
 /// # Returns
 ///
-/// `(id, kind)`, or `None` when the input has no event.
-pub fn event_of(input: &Value) -> Option<(&str, &str)> {
-    let event = input.as_record().ok()?.get("event")?.as_record().ok()?;
+/// `(id, kind)`, or `None` when `event` isn't an event record.
+pub fn event_of(event: &Value) -> Option<(&str, &str)> {
+    let event = event.as_record().ok()?;
     let field = |name: &str| event.get(name).and_then(|v| v.as_str().ok());
     Some((field("id")?, field("kind")?))
 }
@@ -283,16 +420,77 @@ mod tests {
     #[test]
     fn other_values_replace_data() {
         let list = Value::test_list(vec![Value::test_int(1)]);
-        assert!(matches!(
-            interpret(list),
-            Outcome::Update(Update { data: Some(_), .. })
-        ));
+        assert!(matches!(interpret(list), Outcome::Update(u) if u.data.is_some()));
         // A record without an action is data too.
         let rec = record(&[("name", Value::test_string("a"))]);
-        assert!(matches!(
-            interpret(rec),
-            Outcome::Update(Update { data: Some(_), .. })
-        ));
+        assert!(matches!(interpret(rec), Outcome::Update(u) if u.data.is_some()));
+    }
+
+    #[test]
+    fn an_update_selects_scrolls_focuses_and_keeps_vars() {
+        let out = interpret(record(&[
+            ("action", Value::test_string("update")),
+            (
+                "select",
+                record(&[("t", Value::test_int(3)), ("l", Value::test_nothing())]),
+            ),
+            ("scroll", record(&[("p", Value::test_int(12))])),
+            ("focus", Value::test_string("box")),
+            (
+                "dialog",
+                record(&[("markdown", Value::test_string("# Hi"))]),
+            ),
+            ("panel", Value::test_nothing()),
+            ("vars", record(&[("depth", Value::test_int(2))])),
+        ]));
+        let Outcome::Update(update) = out else {
+            panic!("expected an update, got {out:?}");
+        };
+        assert_eq!(
+            update.select,
+            vec![("t".to_string(), Some(3)), ("l".to_string(), None)]
+        );
+        assert_eq!(update.scroll, vec![("p".to_string(), 12)]);
+        assert_eq!(update.focus.as_deref(), Some("box"));
+        assert_eq!(
+            update.dialog,
+            Some(MarkdownPage {
+                title: None,
+                markdown: "# Hi".into()
+            })
+        );
+        assert_eq!(update.panel, Some(None));
+        assert_eq!(update.vars, vec![("depth".to_string(), Value::test_int(2))]);
+    }
+
+    #[test]
+    fn badly_shaped_update_fields_are_errors() {
+        let cases = [
+            ("select", record(&[("t", Value::test_int(-1))]), "row index"),
+            (
+                "scroll",
+                record(&[("p", Value::test_int(0))]),
+                "line number",
+            ),
+            ("focus", Value::test_int(1), "widget id"),
+            ("dialog", Value::test_string("hi"), "markdown"),
+            (
+                "panel",
+                record(&[("title", Value::test_string("x"))]),
+                "panel is",
+            ),
+            ("vars", Value::test_list(vec![]), "vars is a record"),
+        ];
+        for (field, value, message) in cases {
+            let out = interpret(record(&[
+                ("action", Value::test_string("update")),
+                (field, value),
+            ]));
+            assert!(
+                matches!(&out, Outcome::Error(m) if m.contains(message)),
+                "{field}: {out:?}"
+            );
+        }
     }
 
     #[test]
@@ -301,13 +499,7 @@ mod tests {
             ("action", Value::test_string("update")),
             ("theme", Value::test_string("Dark")),
         ]));
-        assert!(matches!(
-            dark,
-            Outcome::Update(Update {
-                theme: Some(ThemeChoice::Dark),
-                ..
-            })
-        ));
+        assert!(matches!(dark, Outcome::Update(u) if u.theme == Some(ThemeChoice::Dark)));
         let bad = interpret(record(&[
             ("action", Value::test_string("update")),
             ("theme", Value::test_string("blue")),
