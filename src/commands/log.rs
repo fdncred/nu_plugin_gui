@@ -22,9 +22,9 @@ impl PluginCommand for GuiLog {
     }
 
     fn extra_description(&self) -> &str {
-        "Piped input is collected when the builder runs, because a plugin can't hold a stream between \
-two commands. To keep a log growing, return new lines from `gui run --refresh`, or set them with \
-{action: update, values: {<id>: [...lines]}}."
+        "A piped stream stays unread until the window shows it, and its lines arrive as the \
+command writes them. A hook can also add lines: return them from `gui run --refresh`, or set \
+them with {action: update, values: {<id>: [...lines]}}."
     }
 
     fn signature(&self) -> Signature {

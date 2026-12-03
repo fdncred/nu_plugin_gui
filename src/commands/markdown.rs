@@ -24,7 +24,9 @@ impl PluginCommand for GuiMarkdown {
     }
 
     fn extra_description(&self) -> &str {
-        "The text is the argument, else what the closure returns for the --from value, else the data. \
+        "It shows the --from value, --data or data piped into its own subexpression, else the text \
+argument, else the pipeline's data. A closure turns that value into the text, and the argument is \
+then ignored. \
 Rows from `from md`, which `open` gives for a .md file, show as the Markdown they came from: the \
 file's own lines when the rows say which file, else text put back together from the rows, which \
 loses emphasis and block quotes."

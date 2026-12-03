@@ -17,7 +17,8 @@ impl PluginCommand for GuiSlider {
     }
 
     fn description(&self) -> &str {
-        "Add a slider. Its value is a number: an int when --min, --max and --step are all ints."
+        "Add a slider. Its value is a number: an int when --min, --max, --step and --value are \
+all ints."
     }
 
     fn signature(&self) -> Signature {

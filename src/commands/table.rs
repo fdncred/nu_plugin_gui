@@ -21,9 +21,9 @@ impl PluginCommand for GuiTable {
     }
 
     fn extra_description(&self) -> &str {
-        "Its value is {index, row} (plus checked with --multi). Double-click or Enter submits the \
-window with the row, its index with --index, or the checked rows with --multi, unless --on-submit is \
-given. A lone record is shown as column/value rows."
+        "Its value is {index, row, position, shown} (plus checked with --multi). Double-click or \
+Enter submits the window with the row, its index with --index, or the checked rows with --multi, \
+unless --on-submit is given. A lone record is shown as column/value rows."
     }
 
     fn signature(&self) -> Signature {

@@ -23,9 +23,9 @@ impl PluginCommand for GuiMenu {
 
     fn extra_description(&self) -> &str {
         "Each entry is a record {name, items?, action?, key?}: name is the text, items a list of \
-entries for a dropdown (nested lists become submenus), action the hook an item runs, key a chord \
-shown beside the item and bound while the window is open. A '-' string is a separator. The menu \
-is drawn inside the window, above the other widgets, on every platform."
+entries for a dropdown (an entry with its own items is a submenu), action the hook an item runs, \
+key a chord shown beside the item and bound while the window is open. A '-' string is a separator. \
+The menu is drawn inside the window, above the other widgets, on every platform."
     }
 
     fn signature(&self) -> Signature {

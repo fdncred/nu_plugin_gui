@@ -22,7 +22,8 @@ impl PluginCommand for GuiTree {
 
     fn extra_description(&self) -> &str {
         "Records show their keys, lists their indexes. Its value is {path, value} for the \
-highlighted node; with --walk the value is {name, type, size}. --walk reads at most 10000 entries."
+highlighted node; with --walk, value is the entry's {name, type, size}, its name a full path and \
+no size for a folder. --walk reads at most 10000 entries."
     }
 
     fn signature(&self) -> Signature {

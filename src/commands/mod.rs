@@ -155,7 +155,7 @@ pub(crate) fn input_flags(sig: Signature) -> Signature {
     .named(
         "label",
         SyntaxShape::String,
-        "Caption shown in front of the control inside `gui form`.",
+        "Caption shown above the control inside `gui form`.",
         None,
     )
 }

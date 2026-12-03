@@ -20,8 +20,9 @@ impl PluginCommand for GuiRow {
     }
 
     fn extra_description(&self) -> &str {
-        "Tables, trees, previews, charts and containers stretch to share the width; buttons, \
-labels and other controls keep their natural size. --width on a child overrides that."
+        "Tables, trees, lists, logs, previews, markdown, images, charts, splits and tabs stretch \
+to share the width, and so do a row, column or box holding one. Buttons, labels, forms and other \
+controls keep their natural size. --width on a child overrides that."
     }
 
     fn signature(&self) -> Signature {

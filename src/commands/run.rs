@@ -46,8 +46,8 @@ The settings button at the right of the status bar, or Cmd-, (Ctrl-, on Linux an
 window's settings: the theme, the font size, the text and code fonts, whether --refresh runs, and the \
 button itself. What you pick there, all but the refresh switch, is saved in nu_plugin_gui.json in \
 Nushell's config directory, and later windows start with it. $env.config.plugins.gui sets what you \
-haven't picked: .theme (light, dark or system), .font_size, .font, .mono_font and .settings_button. \
-The flags override both for one window.
+haven't picked: .theme (light, dark or system), .font_size, .font, .mono_font, .settings_button, \
+.inspector_key and .colors (theme colors). The flags override both for one window.
 
 F12 docks an inspector at the right of the window that shows everything the window knows about the \
 widget under the pointer: its options, data, value, hooks and control, and the events it got. \
