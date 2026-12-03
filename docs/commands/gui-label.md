@@ -46,7 +46,7 @@ gui label [text] [source] [flags]
 
 `values.<id>` holds the text the label shows, as a string.
 
-```nu
+```nushell
 (gui label 'Hello from nushell' --id greeting | gui debug).values.greeting
 # => Hello from nushell
 ```
@@ -55,7 +55,7 @@ A hook sets the text with `{action: update, values: {<id>: 'new text'}}`; see [H
 
 Once a hook sets the text, the label keeps it. It stops following its `--from` widget, so a later change there doesn't show:
 
-```nu
+```nushell
 gui textbox --id name
 | gui label --id l --from name {|n| $'Hello, ($n)' }
 | gui bind ctrl-l {|| {action: update, values: {l: Fixed}} }
@@ -82,7 +82,7 @@ A label takes no keys. `--focus` on one only sets `focused` in the state record.
 
 Only a fixed text argument sets the title. A `--titlebar` label that gets its text from a closure, `--data`, `--from` or piped data leaves the window with no title from it:
 
-```nu
+```nushell
 gui textbox --id name
 | gui label --titlebar --from name {|n| $'Editing ($n)' }
 | gui debug --events [{change: name, value: notes.txt}]
@@ -92,7 +92,7 @@ gui textbox --id name
 
 Setting the label's value from a hook changes `values.<id>` but not the title. Return `title` in the update to retitle the window:
 
-```nu
+```nushell
 gui label First --titlebar --id t
 | gui bind ctrl-t {|| {action: update, values: {t: Second}} }
 | gui debug --events [{key: ctrl-t}]
@@ -118,25 +118,25 @@ From `help gui label`:
 
 A window with a heading.
 
-```nu
+```nushell
 gui label 'Hello from nushell' --size h1 | gui run
 ```
 
 Greet whatever is typed, as it is typed.
 
-```nu
+```nushell
 gui textbox --id name | gui label --from name {|n| $'Hello, ($n)!' } | gui run
 ```
 
 A table with the current directory in the status bar.
 
-```nu
+```nushell
 ls | gui table | gui label --status $'(pwd)' | gui run
 ```
 
 A label that describes the highlighted row of a table:
 
-```nu
+```nushell
 [[name size]; [a.txt 10] [b.txt 20]]
 | gui table --id files
 | gui label --id info --from files {|row| $'($row.name) is ($row.size) bytes' }
@@ -147,14 +147,14 @@ A label that describes the highlighted row of a table:
 
 A record shows one field a line:
 
-```nu
+```nushell
 {name: Ada, role: admin} | gui label --id who | gui debug | get values.who | lines | to nuon
 # => ["name: Ada", "role: admin"]
 ```
 
 A counter that a button adds to:
 
-```nu
+```nushell
 gui label 0 --id count --size h1
 | gui button '+1' {|s| {action: update, values: {count: (($s.values.count | into int) + 1)}} }
 | gui debug --events [{click: button-0} {click: button-0}]
@@ -164,7 +164,7 @@ gui label 0 --id count --size h1
 
 A window titled from a textbox when you press Enter in it:
 
-```nu
+```nushell
 gui label Untitled --titlebar
 | gui textbox --id name --on-submit {|s| {action: update, title: $s.values.name} }
 | gui debug --events [{change: name, value: notes.txt} {submit: name}]

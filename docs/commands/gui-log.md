@@ -51,7 +51,7 @@ A builder doesn't read a stream piped into it. It keeps it and returns at once, 
 
 `values.<id>` is the list of items the log shows, as they are, so strings stay strings and records stay records. It holds only the newest `--max-lines` of them.
 
-```nu
+```nushell
 1..5 | each { $'line ($in)' } | gui log --id log --max-lines 2 | gui debug | get values.log
 # => ["line 4", "line 5"]
 ```
@@ -81,19 +81,19 @@ From `help gui log`:
 
 Follow a file: each line shows as tail prints it.
 
-```nu
+```nushell
 ^tail -f app.log | gui log | gui run
 ```
 
 A clock that logs a line a second.
 
-```nu
+```nushell
 gui log --id log | gui run --refresh 1sec {|s| {action: update, values: {log: ($s.values.log? | default [] | append (date now | format date '%T'))}} }
 ```
 
 Three ticks of a refresh hook that appends a line each time:
 
-```nu
+```nushell
 gui log --id log
 | gui debug {|s| {action: update, values: {log: ($s.values.log | append tick)}} } --events [{refresh: true} {refresh: true} {refresh: true}]
 | get values.log
@@ -102,7 +102,7 @@ gui log --id log
 
 A closure that turns records into lines:
 
-```nu
+```nushell
 [[level msg]; [info started] [warn 'disk low']]
 | gui log --id log {|rows| $rows | each {|r| $'($r.level): ($r.msg)' } }
 | gui debug
@@ -112,7 +112,7 @@ A closure that turns records into lines:
 
 A button that adds a line with the time it was pressed:
 
-```nu
+```nushell
 gui button Mark {|s| {action: update, values: {log: ($s.values.log | append (date now | format date '%T'))}} }
 | gui log --id log
 | gui run
@@ -120,7 +120,7 @@ gui button Mark {|s| {action: update, values: {log: ($s.values.log | append (dat
 
 Command output, a line at a time:
 
-```nu
+```nushell
 ^printf 'one\ntwo\n' | gui log --id log | gui debug | get values.log
 # => [one, two]
 ```

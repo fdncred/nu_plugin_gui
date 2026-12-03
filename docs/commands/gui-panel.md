@@ -42,7 +42,7 @@ gui panel <markdown> [flags]
 
 Hooks see the panel as `panel` in the state record, `{title, markdown}`, only while it's open. `$s.panel?` is `null` once it's closed. See [The state record](../state.md).
 
-```nu
+```nushell
 gui label hi | gui panel '**h** shows help' --title Keys | gui debug | get panel | to nuon
 # => {title: Keys, markdown: "**h** shows help"}
 ```
@@ -57,19 +57,19 @@ From `help gui panel`:
 
 Open a window with a panel of help on the right.
 
-```nu
+```nushell
 gui label hi | gui panel '**h** shows help' --title Keys | gui run
 ```
 
 Hooks see the panel in the state record.
 
-```nu
+```nushell
 (gui label hi | gui panel '**h** shows help' --title Keys | gui debug).panel.title
 ```
 
 Space hides the panel, and opens it again for the highlighted row:
 
-```nu
+```nushell
 [[n]; [a] [b]]
 | gui table --id t
 | gui bind space {|s| {action: update, panel: (if $s.panel? == null { {title: Row, markdown: $s.values.t.row.n} })} }
@@ -81,7 +81,7 @@ Space hides the panel, and opens it again for the highlighted row:
 
 A hook that changes the text and keeps the title:
 
-```nu
+```nushell
 gui label hi
 | gui panel 'Version 1' --title Notes
 | gui bind ctrl-n {|s| {action: update, panel: {title: $s.panel.title, markdown: 'Version 2'}} }
@@ -92,7 +92,7 @@ gui label hi
 
 A key that closes it:
 
-```nu
+```nushell
 gui label hi
 | gui panel 'Press **h** to hide this.' --title Help
 | gui bind h {|| {action: update, panel: null} }
@@ -103,7 +103,7 @@ gui label hi
 
 Data piped in goes past the panel to the table:
 
-```nu
+```nushell
 [[name]; [a] [b]] | gui panel 'Two rows' | gui table --id t | gui debug | get widgets.0.rows
 # => 2
 ```

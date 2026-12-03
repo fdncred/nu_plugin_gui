@@ -16,7 +16,7 @@ Every hook gets this record, and `gui run` returns it when the window closes. [`
 
 Highlighting the second row and pressing Enter gives:
 
-```nu
+```nushell
 [[name]; [a] [b]]
 | gui table --id files
 | gui debug --events [{select: files, index: 1} {submit: files}]
@@ -46,7 +46,7 @@ Charts, previews, images, separators and containers have no value.
 
 For a table or list, `index` is the row's place in the data, `position` is its place on screen after sorting and searching, and `shown` is how many rows show.
 
-```nu
+```nushell
 [[name]; [a] [b] [c]] | gui table --id t | gui debug --events [{select: t, index: 1}] | get values.t
 # => {index: 1, row: {name: b}, position: 1, shown: 3}
 ```

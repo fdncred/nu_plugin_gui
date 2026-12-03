@@ -40,7 +40,7 @@ gui button <label> [hook] [flags]
 
 A button has no value, so `values` has no entry for it:
 
-```nu
+```nushell
 (gui button Save --id save | gui debug).values
 # => {}
 ```
@@ -49,7 +49,7 @@ A button has no value, so `values` has no entry for it:
 
 A press fires a `click` event and runs the hook. In the hook, `$s.event` is:
 
-```nu
+```nushell
 {id: save, kind: click, value: null}
 ```
 
@@ -57,7 +57,7 @@ A press fires a `click` event and runs the hook. In the hook, `$s.event` is:
 
 When the hook asks a question with `{action: confirm, message: ...}`, it runs again once you answer, and `$s.event` is then:
 
-```nu
+```nushell
 {id: del, kind: confirm, value: true, message: "Delete notes.txt?"}
 ```
 
@@ -79,25 +79,25 @@ From `help gui button`:
 
 Save what was typed, then close the window.
 
-```nu
+```nushell
 gui textbox --id name | gui button Save --variant primary {|s| $s.values.name | save -f name.txt; {action: quit} } | gui run
 ```
 
 A counter.
 
-```nu
+```nushell
 gui label 0 --id count --size h1 | gui button '+1' {|s| {action: update, values: {count: (($s.values.count | into int) + 1)}} } | gui run
 ```
 
 Ask before deleting: the hook runs again with the answer.
 
-```nu
+```nushell
 gui button Delete --variant danger {|s| if $s.event.kind == confirm { if $s.event.value { rm notes.txt } } else { {action: confirm, title: Delete, message: 'Delete notes.txt?'} } } | gui run
 ```
 
 OK and Cancel buttons, where `action` says which one you pressed:
 
-```nu
+```nushell
 gui textbox --id name
 | gui row [(gui button OK --id ok --variant primary {|| {action: submit} }) (gui button Cancel --id cancel {|| {action: quit} })]
 | gui debug --events [{change: name, value: Ada} {click: ok}]
@@ -107,7 +107,7 @@ gui textbox --id name
 
 A toast after a press, which `gui debug` lists under `notices`:
 
-```nu
+```nushell
 gui button Save --id save {|| {action: notify, message: Saved, level: success} }
 | gui debug --events [{click: save}]
 | get notices
@@ -116,7 +116,7 @@ gui button Save --id save {|| {action: notify, message: Saved, level: success} }
 
 The question from the help example, answered with Cancel:
 
-```nu
+```nushell
 gui label '' --id said
 | gui button Delete --id del --variant danger {|s|
     if $s.event.kind == confirm {

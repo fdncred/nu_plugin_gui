@@ -36,7 +36,7 @@ gui date [flags]
 
 `--value` takes a date or `'YYYY-MM-DD'` text. Text becomes local midnight on that day:
 
-```nu
+```nushell
 (gui date --id d --value '2026-12-03' | gui debug).values.d == ('2026-12-03' | into datetime)
 # => true
 ```
@@ -49,7 +49,7 @@ A hook sets the day by returning `{action: update, values: {<id>: '2026-12-25'}}
 
 Picking a day fires a `change` event, and `--on-change` runs with it. Where local time is six hours behind UTC, `$s.event` in the hook is:
 
-```nu
+```nushell
 {id: due, kind: change, value: 2026-12-17T00:00:00-06:00}
 ```
 
@@ -68,19 +68,19 @@ From `help gui date`:
 
 Ask for a day, starting from today.
 
-```nu
+```nushell
 gui form [(gui date --id due --value (date now) --label Due)] | gui run | get values.due
 ```
 
 The value is a date.
 
-```nu
+```nushell
 (gui date --id d --value 2026-12-03T00:00:00+09:00 | gui debug).values.d
 ```
 
 A label that names the weekday of the day picked:
 
-```nu
+```nushell
 gui date --id due --value '2026-12-03'
 | gui label --id day --from due {|d| if $d == null { 'no day' } else { $d | format date '%A' } }
 | gui debug --events [{change: due, value: '2026-12-25'}]
@@ -90,7 +90,7 @@ gui date --id due --value '2026-12-03'
 
 A button that moves the day a week on:
 
-```nu
+```nushell
 gui date --id due --value '2026-12-03'
 | gui button 'Next week' --id next {|s| {action: update, values: {due: ($s.values.due + 1wk)}} }
 | gui debug --events [{click: next}]
@@ -101,7 +101,7 @@ gui date --id due --value '2026-12-03'
 
 Text from a hook that isn't a date keeps the old day and warns:
 
-```nu
+```nushell
 gui date --id due --value '2026-12-03'
 | gui button Later --id later {|| {action: update, values: {due: 'next week'}} }
 | gui debug --events [{click: later}]

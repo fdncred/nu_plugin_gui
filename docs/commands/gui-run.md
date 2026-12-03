@@ -43,7 +43,7 @@ gui run [hook] [flags]
 - `action` is `submit` when a hook submitted, or when Enter or a double-click on a row, a one-line textbox or a number field did.
 - `action` is `quit` when a hook quit, or when you closed the window with Esc, Cmd-W, Ctrl-W, its close button or Ctrl-C in the shell.
 
-```nu
+```nushell
 let result = ls | gui table | gui run
 if $result.action == submit { $result.selected.name }
 ```
@@ -52,7 +52,7 @@ if $result.action == submit { $result.selected.name }
 
 `--refresh` runs the `hook` closure on a timer, for as long as the window is open. The hook gets the state record and returns what any [hook](../hooks.md) returns, so plain data replaces the pipeline's data and every widget that shows it redraws. The settings dialog has a switch that pauses it.
 
-```nu
+```nushell
 ps | gui table --id procs | gui run --refresh 2sec {|| ps }
 ```
 
@@ -73,7 +73,7 @@ Without `--refresh`, the `hook` closure never runs, and `--refresh` without a ho
 
 `--snapshot out.png` opens the window, draws it, saves it as a PNG and closes it, and `gui run` returns with `action: quit`. It's for checking a layout without clicking anything. If the PNG can't be saved, the error goes to stderr and the window still closes.
 
-```nu
+```nushell
 ls | gui split [(gui table --columns [name size]) (gui preview)] | gui run --size [880 544] --theme light --snapshot files.png
 ```
 
@@ -87,31 +87,31 @@ From `help gui run`:
 
 Pick a file and get its name.
 
-```nu
+```nushell
 ls | gui table | gui run | get selected.name
 ```
 
 Plain data opens in a table.
 
-```nu
+```nushell
 ps | gui run
 ```
 
 A process list that refreshes every two seconds.
 
-```nu
+```nushell
 ps | gui table --id procs | gui run --refresh 2sec {|| ps }
 ```
 
 Draw the GUI in the terminal; click and type there.
 
-```nu
+```nushell
 ls | gui table | gui run --term
 ```
 
 Ask a question and get a bool:
 
-```nu
+```nushell
 gui label 'Delete the build folder?'
 | gui row [(gui button Yes --variant primary {|| {action: submit, selected: true} }) (gui button No {|| {action: submit, selected: false} })]
 | gui run --title Confirm --size [320 140]
@@ -120,7 +120,7 @@ gui label 'Delete the build folder?'
 
 A clock whose label updates every second:
 
-```nu
+```nushell
 gui label (date now | format date '%T') --id now --size h1
 | gui run --refresh 1sec {|| {action: update, values: {now: (date now | format date '%T')}} }
 ```

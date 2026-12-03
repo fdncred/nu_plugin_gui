@@ -33,7 +33,7 @@ gui color [flags]
 
 `values.<id>` holds the color as lowercase `'#rrggbb'`, or `'#rrggbbaa'` when it isn't opaque, and `null` before you pick one. `--value` takes `'#rgb'`, `'#rrggbb'` or `'#rrggbbaa'` in any case, and reads back in that one spelling. An alpha of `ff` drops off:
 
-```nu
+```nushell
 (gui color --id c --value '#1E66F5FF' | gui debug).values.c
 # => #1e66f5
 ```
@@ -46,7 +46,7 @@ A hook sets the color by returning `{action: update, values: {<id>: '#22c55e'}}`
 
 Picking a color fires a `change` event, and `--on-change` runs with it. In the hook, `$s.event` is:
 
-```nu
+```nushell
 {id: accent, kind: change, value: "#22c55e"}
 ```
 
@@ -64,19 +64,19 @@ From `help gui color`:
 
 Ask for a color.
 
-```nu
+```nushell
 gui form [(gui color --id accent --value '#1e66f5' --label Accent)] | gui run | get values.accent
 ```
 
 Colors read back as lowercase #rrggbb.
 
-```nu
+```nushell
 (gui color --id c --value '#ABC' | gui debug).values.c
 ```
 
 A label that follows the color through `--from`:
 
-```nu
+```nushell
 gui color --id accent --value '#1e66f5'
 | gui label --id hex --from accent {|c| $'accent is ($c)' }
 | gui debug --events [{change: accent, value: '#ABC'}]
@@ -86,7 +86,7 @@ gui color --id accent --value '#1e66f5'
 
 A button that sets the color from a hook:
 
-```nu
+```nushell
 gui color --id accent --value '#1e66f5'
 | gui button Green --id green {|| {action: update, values: {accent: '#22C55E'}} }
 | gui debug --events [{click: green}]
@@ -96,7 +96,7 @@ gui color --id accent --value '#1e66f5'
 
 A color name from a hook keeps the old color and warns:
 
-```nu
+```nushell
 gui color --id accent --value '#1e66f5'
 | gui button Red --id red {|| {action: update, values: {accent: red}} }
 | gui debug --events [{click: red}]

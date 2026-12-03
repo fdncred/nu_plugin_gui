@@ -36,7 +36,7 @@ gui slider [flags]
 
 `values.<id>` holds a number. It's an int when every number you give the flags is an int, `--value` included, and a float otherwise:
 
-```nu
+```nushell
 (gui slider --id volume --max 10 --value 7.5 | gui debug).values.volume
 # => 7.5
 ```
@@ -49,7 +49,7 @@ A hook sets the value by returning `{action: update, values: {<id>: 5.0}}`. The 
 
 While you drag, `values.<id>` and every widget that follows the slider through `--from` update as the thumb moves. The `change` event fires once, when you let go at a new value, and `--on-change` runs then. In the hook, `$s.event` is:
 
-```nu
+```nushell
 {id: volume, kind: change, value: 4}
 ```
 
@@ -68,19 +68,19 @@ From `help gui slider`:
 
 Show the slider's value as it moves.
 
-```nu
+```nushell
 gui slider --id size --min 8 --max 32 --value 14 | gui label --from size {|n| $'($n)px' } | gui run
 ```
 
 An int slider's value.
 
-```nu
+```nushell
 (gui slider --id volume --max 10 --value 7 | gui debug).values.volume
 ```
 
 The label from the help example, after a release at 20:
 
-```nu
+```nushell
 gui slider --id size --min 8 --max 32 --value 14
 | gui label --id shown --from size {|n| $'($n)px' }
 | gui debug --events [{change: size, value: 20}]
@@ -90,14 +90,14 @@ gui slider --id size --min 8 --max 32 --value 14
 
 A float slider from 0 to 1:
 
-```nu
+```nushell
 (gui slider --id opacity --max 1.0 --step 0.05 --value 0.8 | gui debug).values.opacity
 # => 0.8
 ```
 
 A button that sets the slider to its lowest value:
 
-```nu
+```nushell
 gui slider --id volume --max 10 --value 7
 | gui button Mute --id mute {|| {action: update, values: {volume: 0.0}} }
 | gui debug --events [{click: mute}]

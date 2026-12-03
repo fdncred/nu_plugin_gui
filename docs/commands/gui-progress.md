@@ -43,7 +43,7 @@ gui progress [source] [flags]
 
 `values.<id>` holds the fill, a float from 0 to 1. That's not the number you gave the bar:
 
-```nu
+```nushell
 (gui progress --id p --value 5 --total 10 | gui debug).values.p
 # => 0.5
 ```
@@ -55,7 +55,7 @@ gui progress [source] [flags]
 
 A hook sets the number out of `--total`, not the fill. With `--total 10`, setting `7.5` reads back as `0.75`, so a hook that steps the bar multiplies the fill it reads by the total, as the help example does. See [Hooks](../hooks.md).
 
-```nu
+```nushell
 gui progress --id p --total 10
 | gui bind ctrl-p {|| {action: update, values: {p: 7.5}} }
 | gui debug --events [{key: ctrl-p}]
@@ -65,7 +65,7 @@ gui progress --id p --total 10
 
 The bar reads a float, and only `--value` takes an int. A hook that sets an int such as `5`, text, or anything else that isn't a float empties the bar, so write `5.0`. An int or text from `--data`, the pipeline, `--from` or a closure doesn't count at all. The bar keeps its `--value`, or stays empty without one, so end such a closure with `into float`.
 
-```nu
+```nushell
 gui progress --id p --total 10
 | gui bind ctrl-p {|| {action: update, values: {p: 5}} }
 | gui debug --events [{key: ctrl-p}]
@@ -80,7 +80,7 @@ gui progress --id p --total 10
 - A closure gets the `--from` value, or the data, and returns the number.
 - A number a hook sets lasts until the `--from` widget changes. Then the closure's number takes over again:
 
-```nu
+```nushell
 gui slider --id s --min 0 --max 100 --value 40
 | gui progress --id p --from s {|v| $v / 100 }
 | gui bind ctrl-p {|| {action: update, values: {p: 0.1}} }
@@ -104,13 +104,13 @@ From `help gui progress`:
 
 A bar that fills over ten seconds.
 
-```nu
+```nushell
 gui progress --value 0 --total 10 --id p | gui run --refresh 1sec {|s| {action: update, values: {p: (($s.values.p * 10) + 1)}} }
 ```
 
 The same bar after three ticks, without a window:
 
-```nu
+```nushell
 gui progress --value 0 --total 10 --id p
 | gui debug --events [{refresh: true} {refresh: true} {refresh: true}] {|s| {action: update, values: {p: (($s.values.p * 10) + 1)}} }
 | get values.p
@@ -119,7 +119,7 @@ gui progress --value 0 --total 10 --id p
 
 A bar that follows a slider through a closure:
 
-```nu
+```nushell
 gui slider --id volume --min 0 --max 100 --value 40
 | gui progress --id level --from volume {|v| $v / 100 }
 | gui debug --events [{change: volume, value: 80}]
@@ -129,7 +129,7 @@ gui slider --id volume --min 0 --max 100 --value 40
 
 A captioned bar three steps of four along:
 
-```nu
+```nushell
 gui progress --id copied --label Copying --total 4 --value 3 | gui debug | get values.copied
 # => 0.75
 ```

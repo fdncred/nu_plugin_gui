@@ -2,7 +2,7 @@
 
 The `gui` commands build desktop windows out of Nushell pipelines, the way the `tui` commands build terminal screens. Each builder adds a widget, containers nest them, and `gui run` opens the window and returns a record when it closes. [GPUI](https://www.gpui.rs) draws it, with the widgets from [gpui-kit](https://gpui-kit.com).
 
-```nu
+```nushell
 ls | gui split [(gui table --columns [name size]) (gui preview)] | gui run | get selected.name
 ```
 
@@ -16,7 +16,7 @@ Double-click a row and the window closes and hands that row to the rest of the p
 
 Each [release](https://github.com/fdncred/nu_plugin_gui/releases) has binaries for macOS, Linux and Windows, on x86_64 and ARM64. [cargo-binstall](https://github.com/cargo-bins/cargo-binstall) downloads the one for your system into `~/.cargo/bin`. Where there isn't one, it builds from source, as `cargo install nu_plugin_gui` does:
 
-```nu
+```nushell
 cargo binstall nu_plugin_gui
 plugin add ~/.cargo/bin/nu_plugin_gui    # nu_plugin_gui.exe on Windows
 plugin use gui
@@ -28,7 +28,7 @@ So far the GUI has been opened only on macOS. On Windows 10 the plugin builds an
 
 ## A first GUI
 
-```nu
+```nushell
 gui label 'Sign in' --size h2
 | gui form [
     (gui textbox --id name --label Name)
@@ -45,7 +45,7 @@ gui label 'Sign in' --size h2
 
 The ids key `values` in the record `gui run` returns. Buttons, binds, menus and `--on-change` closures are hooks: each gets that record and returns what should happen next.
 
-```nu
+```nushell
 gui label 0 --id count --size h1
 | gui button '+1' {|s| {action: update, values: {count: (($s.values.count | into int) + 1)}} }
 | gui run
@@ -53,7 +53,7 @@ gui label 0 --id count --size h1
 
 `gui run --term` draws the same GUI inside a terminal that shows kitty graphics or sixel. `gui debug` runs it with no window and replays events, for tests and scripts:
 
-```nu
+```nushell
 gui textbox --id name | gui debug --events [{change: name, value: Ada} {submit: name}] | get selected
 # => Ada
 ```
@@ -109,7 +109,7 @@ Each demo has its own file in `examples`, so `demo timer` is in `examples/timer.
 
 The 13 utilities above the last row take `--term` to draw in the terminal and `--events` to run without a window. `examples/test-demos.nu` uses `--events` to check each one:
 
-```nu
+```nushell
 nu --plugin-config target/no-plugins.msgpackz --plugins '[target/release/nu_plugin_gui]' examples/test-demos.nu
 ```
 
@@ -119,11 +119,11 @@ To save a demo's window as a picture, the way the screenshots here were made, se
 
 ## Tests
 
-```nu
+```nushell
 cargo test
 ```
 
-The tests drive every widget through `gui debug`, so they need no display. `tests/parse.rs` parses every command's examples and every `nu` block in this README and `docs/`. `gui run --snapshot out.png` draws a window to a PNG and closes it, for checking a layout by eye.
+The tests drive every widget through `gui debug`, so they need no display. `tests/parse.rs` parses every command's examples and every `nushell` block in this README and `docs/`. `gui run --snapshot out.png` draws a window to a PNG and closes it, for checking a layout by eye.
 
 ## License
 

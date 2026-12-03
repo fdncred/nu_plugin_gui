@@ -75,7 +75,7 @@ A source closure that fails shows its error above the table, and the table has n
 
 The first row starts highlighted. `--index` doesn't change the value; it changes what the table submits.
 
-```nu
+```nushell
 [[name size]; [a 1] [b 2]] | gui table --id t | gui debug --events [{select: t, index: 1}] | get values.t
 # => {index: 1, row: {name: b, size: 2}, position: 1, shown: 2}
 ```
@@ -96,7 +96,7 @@ Enter or a double-click on a row submits. Without `--on-submit`, the window clos
 
 With `--on-submit`, the hook runs instead and the window stays open, unless the hook returns `{action: submit}` or `{action: quit}`. [The state record](../state.md) has the rest of what `gui run` returns.
 
-```nu
+```nushell
 [[name size]; [a 1] [b 2]] | gui table --id t --index | gui debug --events [{select: t, index: 1} {submit: t}] | select action selected
 # => {action: submit, selected: 1}
 ```
@@ -111,7 +111,7 @@ A table fires three kinds of event. In a hook, `$s.event` is `{id, kind, value}`
 | `check` | A `--multi` box is ticked or unticked | `--on-select` | The table's value, with the new `checked` |
 | `submit` | Enter or a double-click | `--on-submit` | What the table would submit |
 
-```nu
+```nushell
 {id: t, kind: select, value: {index: 1, row: {name: b, size: 2}, position: 1, shown: 2}}
 ```
 
@@ -155,37 +155,37 @@ From `help gui table`:
 
 Pick a file.
 
-```nu
+```nushell
 ls | gui table --columns [name type size] | gui run | get selected.name
 ```
 
 A directory tree that lists the highlighted folder.
 
-```nu
+```nushell
 ls | gui split [(gui tree --walk .) (gui table --from tree-0 {|node| ls $node.name })] | gui run
 ```
 
 Rows show as a stream produces them.
 
-```nu
+```nushell
 1.. | each {|i| sleep 1sec; {tick: $i, at: (date now)} } | gui table | gui run
 ```
 
 Color file names that came without pipeline metadata.
 
-```nu
+```nushell
 [[old new]; [a.txt b.txt]] | gui table --paths [old new] | gui run
 ```
 
 Highlight the second row without a window.
 
-```nu
+```nushell
 ([[name size]; [a 1] [b 2]] | gui table --id t | gui debug --events [{select: t, index: 1}]).values.t.row.name
 ```
 
 Tick two rows and submit them. The ticked rows come back in data order:
 
-```nu
+```nushell
 [[name size]; [a 1] [b 2] [c 3]]
 | gui table --id t --multi
 | gui debug --events [{check: t, index: 2} {check: t, index: 0} {submit: t}]
@@ -195,21 +195,21 @@ Tick two rows and submit them. The ticked rows come back in data order:
 
 Sort by size, largest first. Row 0 stays highlighted and now shows second:
 
-```nu
+```nushell
 [[name size]; [b 2] [c 3] [a 1]] | gui table --id t | gui debug --events [{sort: t, column: size, descending: true}] | get values.t
 # => {index: 0, row: {name: b, size: 2}, position: 1, shown: 3}
 ```
 
 A lone record shows one row per field:
 
-```nu
+```nushell
 {name: nu, version: '0.117'} | gui table --id t | gui debug --events [{select: t, index: 1}] | get values.t.row
 # => {column: version, value: "0.117"}
 ```
 
 A second table that lists the files of the folder highlighted in the first:
 
-```nu
+```nushell
 [[name files]; [src [[file]; [main.rs] [lib.rs]]] [docs [[file]; [README.md]]]]
 | gui table --id dirs --columns [name]
 | gui table --id files --from dirs {|row| $row.files }
@@ -220,7 +220,7 @@ A second table that lists the files of the folder highlighted in the first:
 
 A key that steps the highlight down a sorted table:
 
-```nu
+```nushell
 [[n]; [2] [3] [1]]
 | gui table --id t
 | gui bind j {|s| {action: update, select: {t: {position: ($s.values.t.position + 1)}}} }
@@ -231,7 +231,7 @@ A key that steps the highlight down a sorted table:
 
 A status line that follows the highlight:
 
-```nu
+```nushell
 [[name size]; [a 1] [b 2]]
 | gui table --id t --on-select {|s| {action: update, values: {status: $'row ($s.values.t.position + 1) of ($s.values.t.shown)'}} }
 | gui label --id status --status
@@ -242,7 +242,7 @@ A status line that follows the highlight:
 
 A file list where Enter shows a toast instead of closing the window:
 
-```nu
+```nushell
 ls | gui table --columns [name size] --on-submit {|s| {action: notify, message: $'picked ($s.event.value.name)'} } | gui run
 ```
 

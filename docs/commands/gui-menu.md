@@ -37,13 +37,13 @@ gui menu <items> [flags]
 
 Picking an item fires a `menu` event, and its `action` runs with it. In the hook, `$s.event` holds the menu's id and the item's name:
 
-```nu
+```nushell
 {id: m, kind: menu, value: Open}
 ```
 
 Pressing an item's `key` fires a `key` event instead, as a bind does:
 
-```nu
+```nushell
 {id: '', kind: key, value: ctrl-o}
 ```
 
@@ -81,19 +81,19 @@ From `help gui menu`:
 
 A File menu with Reload and Quit.
 
-```nu
+```nushell
 ls | gui menu [{name: File, items: [{name: Reload, key: cmd-r, action: {|| ls }} '-' {name: Quit, key: cmd-q, action: {|| {action: quit} }}]}] | gui table | gui run
 ```
 
 Pick a menu item without a window.
 
-```nu
+```nushell
 (gui menu [{name: File, items: [{name: Quit, action: {|| {action: quit} }}]}] | gui debug --events [{menu: menu-0, path: [File Quit]}]).action
 ```
 
 What an item's hook gets in `$s.event`:
 
-```nu
+```nushell
 gui menu --id m [{name: File, items: [{name: Open, action: {|s| {action: update, vars: {event: $s.event}} }}]}]
 | gui debug --events [{menu: m, path: [File Open]}]
 | get vars.event | to nuon
@@ -102,7 +102,7 @@ gui menu --id m [{name: File, items: [{name: Open, action: {|s| {action: update,
 
 A submenu, picked by name:
 
-```nu
+```nushell
 gui label hi --id l
 | gui menu [{name: File, items: [
     {name: Recent, items: [{name: notes.txt, action: {|s| {action: update, values: {l: $s.event.value}} }}]}
@@ -116,7 +116,7 @@ gui label hi --id l
 
 The same kind of path by index, where the `'-'` line is index 1:
 
-```nu
+```nushell
 gui menu [{name: File, items: [{name: Open} '-' {name: Quit, action: {|| {action: quit} }}]}]
 | gui debug --events [{menu: menu-0, path: [0 2]}]
 | get action
@@ -125,7 +125,7 @@ gui menu [{name: File, items: [{name: Open} '-' {name: Quit, action: {|| {action
 
 An entry in the bar that runs at once, with no dropdown:
 
-```nu
+```nushell
 gui label hi --id l
 | gui menu [{name: Reload, action: {|| {action: update, values: {l: reloaded}} }}]
 | gui debug --events [{menu: menu-0, path: [Reload]}]
@@ -135,7 +135,7 @@ gui label hi --id l
 
 A bind of the same key wins over the menu item:
 
-```nu
+```nushell
 gui label hi --id l
 | gui menu [{name: File, items: [{name: Save, key: cmd-s, action: {|| {action: update, values: {l: menu}} }}]}]
 | gui bind cmd-s {|| {action: update, values: {l: bind}} }

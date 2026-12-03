@@ -63,19 +63,19 @@ From `help gui split`:
 
 A file list beside a preview.
 
-```nu
+```nushell
 ls | gui split --sizes ['40%' '1fr'] [(gui table --columns [name size]) (gui preview)] | gui run
 ```
 
 Two tables with their own data, one above the other.
 
-```nu
+```nushell
 gui split --vertical [(ls | gui table) (ps | gui table)] | gui run
 ```
 
 A preview that shows a field of the row highlighted in the table beside it:
 
-```nu
+```nushell
 [[name event]; [a one] [b two]]
 | gui split [(gui table --id t) (gui preview --id p {|row| $row.event })]
 | gui debug --events [{select: t, index: 1}]
@@ -85,7 +85,7 @@ A preview that shows a field of the row highlighted in the table beside it:
 
 Each pane with its own data:
 
-```nu
+```nushell
 gui split --vertical [([[name]; [a] [b]] | gui table --id files) ([[pid]; [1] [2] [3]] | gui table --id procs)]
 | gui debug
 | get widgets.0.children
@@ -96,7 +96,7 @@ gui split --vertical [([[name]; [a] [b]] | gui table --id files) ([[pid]; [1] [2
 
 A list 240 pixels wide beside a vertical split, with the name of the highlighted file over its preview:
 
-```nu
+```nushell
 [[name]; [notes.txt] [todo.txt]]
 | gui split --sizes [240] [
     (gui table --id files)

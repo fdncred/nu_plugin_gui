@@ -40,7 +40,7 @@ A hook sets the text by returning `{action: update, values: {<id>: 'text'}}`, an
 
 Each edit fires a `change` event, and `--on-change` runs with it. In the hook, `$s.event` is:
 
-```nu
+```nushell
 {id: q, kind: change, value: an}
 ```
 
@@ -68,13 +68,13 @@ From `help gui search`:
 
 A filterable file list.
 
-```nu
+```nushell
 ls | gui search --placeholder 'filter files' | gui table | gui run
 ```
 
 A search that hides `apple`, so `banana` takes the highlight:
 
-```nu
+```nushell
 [[name]; [apple] [banana] [cherry]]
 | gui search --id q
 | gui table --id t
@@ -85,7 +85,7 @@ A search that hides `apple`, so `banana` takes the highlight:
 
 A search that filters one table of two:
 
-```nu
+```nushell
 [[name]; [apple] [banana] [cherry]]
 | gui search --id q --for [left]
 | gui row [(gui table --id left) (gui table --id right)]
@@ -97,7 +97,7 @@ A search that filters one table of two:
 
 A search that looks only in the `note` column:
 
-```nu
+```nushell
 [[name note]; [apple red] [banana yellow] [cherry red]]
 | gui search --id q --columns [note]
 | gui table --id t
@@ -108,7 +108,7 @@ A search that looks only in the `note` column:
 
 A search over the lines of a log, where `visible` counts the lines that still show:
 
-```nu
+```nushell
 ['error: disk' 'info: ok' 'error: net']
 | gui search --id q
 | gui log --id l

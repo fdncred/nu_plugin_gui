@@ -1,6 +1,6 @@
 //! Parses every example of every command, including the ones that open a
-//! window and so never run in tests, and every ```nu block in the README and
-//! docs/. A signature that can't take its own example (a closure landing in
+//! window and so never run in tests, and every ```nushell block in the README
+//! and docs/. A signature that can't take its own example (a closure landing in
 //! a string slot) fails here.
 //!
 //! Commands the test engine lacks (`ls`, `get`, ...) parse as external
@@ -73,7 +73,7 @@ fn markdown_files(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// The ```nu fenced blocks in `markdown`, each with the line it starts on.
+/// The ```nushell fenced blocks in `markdown`, each with the line it starts on.
 fn nu_blocks(markdown: &str) -> Vec<(usize, String)> {
     let mut blocks = Vec::new();
     let mut open: Option<(usize, String)> = None;
@@ -85,7 +85,7 @@ fn nu_blocks(markdown: &str) -> Vec<(usize, String)> {
                 block.push_str(line);
                 block.push('\n');
             }
-            None if fence == "```nu" => open = Some((number + 1, String::new())),
+            None if fence == "```nushell" => open = Some((number + 1, String::new())),
             None => {}
         }
     }
@@ -105,6 +105,14 @@ fn every_doc_example_parses() -> Result<(), ShellError> {
         failures.extend(nu_blocks(&text).into_iter().filter_map(|(line, block)| {
             parse_error(&t, &block).map(|err| format!("{name}:{line}\n{block}    {err}"))
         }));
+        // GitHub colors ```nushell but not ```nu, and this test parses only
+        // the former, so a ```nu block would go unchecked.
+        failures.extend(
+            text.lines()
+                .enumerate()
+                .filter(|(_, line)| line.trim_start() == "```nu")
+                .map(|(number, _)| format!("{name}:{}: fence it ```nushell", number + 1)),
+        );
     }
     assert!(
         failures.is_empty(),
@@ -115,8 +123,9 @@ fn every_doc_example_parses() -> Result<(), ShellError> {
 }
 
 #[test]
-fn nu_blocks_finds_only_nu_fences() {
-    let markdown = "text\n```nu\nls\n| gui run\n```\n```text\nnot nu\n```\n  ```nu\n1\n  ```\n";
+fn nu_blocks_finds_only_nushell_fences() {
+    let markdown =
+        "text\n```nushell\nls\n| gui run\n```\n```text\nnot nu\n```\n  ```nushell\n1\n  ```\n";
     assert_eq!(
         nu_blocks(markdown),
         vec![(2, "ls\n| gui run\n".to_string()), (9, "1\n".to_string())]

@@ -10,7 +10,7 @@ A hook is a closure the window runs when something happens. These all take one:
 
 The hook gets the [state record](state.md) as `$in`, and as its first parameter if it declares one. Inside a hook, `$s.event` says what fired it.
 
-```nu
+```nushell
 gui label 0 --id count --size h1
 | gui button '+1' {|s| {action: update, values: {count: (($s.values.count | into int) + 1)}} }
 | gui run
@@ -60,7 +60,7 @@ Through `values`, each widget takes:
 
 A hook that returns `confirm` runs again once you answer. That time its event is `{id, kind: confirm, value: bool, message}`. `value` is true for OK and false for Cancel or Esc, `id` is the widget whose event asked, and `message` is the question, so one hook can ask more than one:
 
-```nu
+```nushell
 gui button Delete {|s|
     if $s.event.kind == confirm {
         if $s.event.value { rm notes.txt; {action: notify, message: 'Deleted'} }
@@ -82,7 +82,7 @@ Some hooks put a "Working…" popup over the window when they run longer than 0.
 
 [`gui debug`](commands/gui-debug.md) replays events, runs the hooks they fire, and returns the state, so you can check a hook from a script:
 
-```nu
+```nushell
 gui label 0 --id count
 | gui button '+1' --id plus {|s| {action: update, values: {count: (($s.values.count | into int) + 1)}} }
 | gui debug --events [{click: plus} {click: plus}]

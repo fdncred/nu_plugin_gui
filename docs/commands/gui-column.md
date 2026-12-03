@@ -51,13 +51,13 @@ From `help gui column`:
 
 Two labelled fields side by side.
 
-```nu
+```nushell
 gui row [(gui column [(gui label Name) (gui textbox --id name)]) (gui column [(gui label Email) (gui textbox --id email)])] | gui run
 ```
 
 The same fields without a window:
 
-```nu
+```nushell
 gui row [(gui column [(gui label Name) (gui textbox --id name)]) (gui column [(gui label Email) (gui textbox --id email)])]
 | gui debug --events [{change: name, value: Ada} {change: email, value: ada@example.com}]
 | get values | to nuon
@@ -66,20 +66,20 @@ gui row [(gui column [(gui label Name) (gui textbox --id name)]) (gui column [(g
 
 Thirty labels in a column 200 pixels tall that scrolls. The children can come from `each`, since a list of `gui` values is a list of children:
 
-```nu
+```nushell
 gui column --scroll --height 200 (1..30 | each {|i| gui label $'Line ($i)' }) | gui run
 ```
 
 Without a window, the column has all thirty:
 
-```nu
+```nushell
 gui column --scroll --height 200 (1..30 | each {|i| gui label $'Line ($i)' }) | gui debug | get widgets.0.children | length
 # => 30
 ```
 
 A heading over a table in the left pane of a split, beside a preview:
 
-```nu
+```nushell
 ls | gui split [(gui column [(gui label Files --size h3) (gui table)]) (gui preview)] | gui run
 ```
 

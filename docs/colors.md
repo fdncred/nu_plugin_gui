@@ -10,7 +10,7 @@ The names are red, green, blue, yellow, magenta, cyan, primary, danger, success,
 
 A button's color tints it in place of `--variant`. A chart's color fills its bars, line or area.
 
-```nu
+```nushell
 gui label 'Saved' --color success | gui progress --data 0.3 --color warning | gui run
 ```
 
@@ -22,7 +22,7 @@ gui label 'Saved' --color success | gui progress --data 0.3 --color warning | gu
 - ANSI escapes keep their colors in a preview, label, log, status line or table cell, so `nu-highlight`, `ansi` and `bat --color=always` work. A colored cell is searched and sorted by the text it shows. Its escapes win over its type's color where they set one.
 - Code blocks in [`gui markdown`](commands/gui-markdown.md) take colors by their fence's language.
 
-```nu
+```nushell
 ls examples | gui split [(gui table --columns [name size]) (gui preview --line-numbers)] | gui run
 ps | gui split [(gui table --columns [pid name]) (gui preview {|p| $p | to nuon --indent 2 | nu-highlight })] | gui run
 ```

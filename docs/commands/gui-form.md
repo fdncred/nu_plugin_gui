@@ -60,13 +60,13 @@ From `help gui form`:
 
 A sign-in form.
 
-```nu
+```nushell
 gui form [(gui textbox --id name --label Name) (gui textbox --id pass --label Password --password) (gui select [admin user] --id role --label Role)] | gui button 'Sign in' --variant primary {|| {action: submit} } | gui run | get values
 ```
 
 The same form without a window, with a name typed and the second role picked:
 
-```nu
+```nushell
 gui form [
     (gui textbox --id name --label Name)
     (gui textbox --id pass --label Password --password)
@@ -79,7 +79,7 @@ gui form [
 
 Enter in a field submits the window with that field's text:
 
-```nu
+```nushell
 gui form [(gui textbox --id name --label Name) (gui textbox --id email --label Email)]
 | gui debug --events [{change: name, value: Ada} {submit: name}]
 | select action selected | to nuon
@@ -88,7 +88,7 @@ gui form [(gui textbox --id name --label Name) (gui textbox --id email --label E
 
 Other inputs in a form. The checkbox shows its own text and no caption:
 
-```nu
+```nushell
 gui form [
     (gui slider --id volume --label Volume --min 0 --max 100 --value 60)
     (gui number --id copies --label Copies --value 1)

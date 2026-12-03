@@ -45,20 +45,20 @@ From `help gui separator`:
 
 A captioned rule between two labels.
 
-```nu
+```nushell
 gui label Top | gui separator Details | gui label Bottom | gui run
 ```
 
 The same GUI without a window. The separator has no entry in `values`:
 
-```nu
+```nushell
 gui label Top | gui separator Details | gui label Bottom | gui debug | get values | to nuon
 # => {"label-0": Top, "label-1": Bottom}
 ```
 
 A vertical separator between two buttons in a row, with `--height 40` setting its length:
 
-```nu
+```nushell
 gui row [(gui button Back {|| }) (gui separator --vertical --height 40) (gui button Next {|| })] | gui run
 ```
 

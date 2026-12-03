@@ -2,7 +2,7 @@
 
 `gui run --term` draws the GUI inside the terminal, and the terminal's mouse and keys drive it. It returns the same record a window would.
 
-```nu
+```nushell
 ls | gui table | gui run --term | get selected.name
 ```
 

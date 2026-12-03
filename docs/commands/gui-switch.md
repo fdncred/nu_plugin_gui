@@ -40,7 +40,7 @@ gui switch <label> [flags]
 
 `values.<id>` holds `true` or `false`:
 
-```nu
+```nushell
 (gui switch 'Dark mode' --id dark --checked | gui debug).values.dark
 # => true
 ```
@@ -51,7 +51,7 @@ A hook sets it by returning `{action: update, values: {<id>: true}}`; see [Hooks
 
 Flipping the switch fires a `change` event, and `--on-change` runs with it. In the hook, `$s.event` is:
 
-```nu
+```nushell
 {id: dark, kind: change, value: true}
 ```
 
@@ -69,13 +69,13 @@ From `help gui switch`:
 
 Report each flip in a toast.
 
-```nu
+```nushell
 gui switch 'Dark mode' --id dark --on-change {|s| {action: notify, message: $'dark: ($s.values.dark)'} } | gui run
 ```
 
 The same toast without a window:
 
-```nu
+```nushell
 gui switch 'Dark mode' --id dark --on-change {|s| {action: notify, message: $'dark: ($s.values.dark)'} }
 | gui debug --events [{change: dark, value: true}]
 | get notices
@@ -84,7 +84,7 @@ gui switch 'Dark mode' --id dark --on-change {|s| {action: notify, message: $'da
 
 A switch that changes the window's theme:
 
-```nu
+```nushell
 gui switch 'Dark mode' --id dark --on-change {|s| {action: update, theme: (if $s.values.dark { 'dark' } else { 'light' })} }
 | gui debug --events [{change: dark, value: true}]
 | get theme
@@ -93,7 +93,7 @@ gui switch 'Dark mode' --id dark --on-change {|s| {action: update, theme: (if $s
 
 A button that turns a switch and a checkbox off:
 
-```nu
+```nushell
 gui switch Wrap --id wrap
 | gui checkbox Hidden --id hidden --checked
 | gui button Reset --id reset {|| {action: update, values: {wrap: false, hidden: false}} }

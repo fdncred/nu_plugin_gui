@@ -38,7 +38,7 @@ gui tab <title> <children> [flags]
 
 `values.<id>` is `true` while the tab's page shows and `false` while it doesn't. The first page of each bar shows when the window opens.
 
-```nu
+```nushell
 gui tab Files [(gui label a)] | gui tab Processes [(gui label b)] | gui debug | select page values | to nuon
 # => {page: 0, values: {"tab-0": true, "label-0": a, "tab-1": false, "label-1": b}}
 ```
@@ -72,13 +72,13 @@ From `help gui tab`:
 
 Two pages.
 
-```nu
+```nushell
 gui tab Files [(ls | gui table)] | gui tab Processes [(ps | gui table)] | gui run
 ```
 
 A click on the second title, replayed without a window:
 
-```nu
+```nushell
 gui tab Files --id files [(gui label a)]
 | gui tab Processes --id procs [(gui label b)]
 | gui debug --events [{page: files, index: 1}]
@@ -88,7 +88,7 @@ gui tab Files --id files [(gui label a)]
 
 F1 and F2 show the first and second page:
 
-```nu
+```nushell
 gui tab Files --id files [(gui label a)]
 | gui tab Processes --id procs [(gui label b)]
 | gui bind f1 {|| {action: update, values: {files: true}} }
@@ -100,7 +100,7 @@ gui tab Files --id files [(gui label a)]
 
 F3 flips between two pages:
 
-```nu
+```nushell
 gui tab Files --id files [(gui label a)]
 | gui tab Processes --id procs [(gui label b)]
 | gui bind f3 {|s| {action: update, values: {(if $s.page == 0 { 'procs' } else { 'files' }): true}} }
@@ -111,7 +111,7 @@ gui tab Files --id files [(gui label a)]
 
 Two bars, split by a separator. `page` follows the first bar, and the second bar's page shows in its tabs' values:
 
-```nu
+```nushell
 gui tab A --id a [(gui label 1)] | gui tab B --id b [(gui label 2)]
 | gui separator
 | gui tab C --id c [(gui label 3)] | gui tab D --id d [(gui label 4)]

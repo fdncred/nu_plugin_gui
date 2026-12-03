@@ -2,7 +2,7 @@
 
 A GUI is a `gui` value that builders add widgets to. Each builder takes nothing, a `gui` value, or plain data, and returns a `gui` value with one more widget. [`gui run`](commands/gui-run.md) opens it in a window and returns a record when the window closes. [`gui debug`](commands/gui-debug.md) runs it with no window.
 
-```nu
+```nushell
 gui label 'Sign in' --size h2
 | gui form [
     (gui textbox --id name --label Name)
@@ -21,7 +21,7 @@ gui label 'Sign in' --size h2
 
 Widgets added one after another stack top to bottom. A container takes its children as a list, and each child is built in its own subexpression:
 
-```nu
+```nushell
 gui row [(gui button Back {|| }) (gui button Next {|| })]
 ```
 

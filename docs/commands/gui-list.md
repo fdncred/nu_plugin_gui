@@ -68,7 +68,7 @@ A `source` closure doesn't work on a list. Written without an `items` list befor
 
 The item at `--selected` starts highlighted, or the first item when `--selected` is past the end. `--index` doesn't change the value; it changes what the list submits.
 
-```nu
+```nushell
 gui list [apple banana cherry] --id fruit --selected 2 | gui debug | get values.fruit
 # => {index: 2, row: cherry, position: 2, shown: 3}
 ```
@@ -85,7 +85,7 @@ Enter or a double-click submits. Without `--on-submit`, the window closes and `g
 
 With `--on-submit`, the hook runs instead and the window stays open, unless the hook returns `{action: submit}` or `{action: quit}`.
 
-```nu
+```nushell
 gui list [apple banana cherry] --id fruit --multi | gui debug --events [{check: fruit, index: 2} {check: fruit, index: 0} {submit: fruit}] | get selected
 # => [apple, cherry]
 ```
@@ -100,7 +100,7 @@ A list fires the same three kinds of event as a table. In a hook, `$s.event` is 
 | `check` | A `--multi` box is ticked or unticked | `--on-select` | The list's value, with the new `checked` |
 | `submit` | Enter or a double-click | `--on-submit` | What the list would submit |
 
-```nu
+```nushell
 {id: fruit, kind: select, value: {index: 1, row: banana, position: 1, shown: 3}}
 ```
 
@@ -127,19 +127,19 @@ From `help gui list`:
 
 Pick a fruit.
 
-```nu
+```nushell
 gui list [apple banana cherry] | gui run | get selected
 ```
 
 The list's value holds the highlighted item.
 
-```nu
+```nushell
 (gui list [apple banana cherry] --id fruit --selected 1 | gui debug).values.fruit.row
 ```
 
 Records show their `--display` column, and submit whole:
 
-```nu
+```nushell
 [[name size]; [notes.txt 120] [todo.md 48]]
 | gui list --id files --display name
 | gui debug --events [{select: files, index: 1} {submit: files}]
@@ -149,14 +149,14 @@ Records show their `--display` column, and submit whole:
 
 With `--index`, a submit returns the item's place, while the value still holds the item:
 
-```nu
+```nushell
 gui list [apple banana cherry] --id fruit --index | gui debug --events [{select: fruit, index: 1} {submit: fruit}] | select selected values.fruit.row
 # => {selected: 1, "values.fruit.row": banana}
 ```
 
 A search matches a record's other columns too:
 
-```nu
+```nushell
 [[name color]; [apple red] [kiwi green]]
 | gui search --id q
 | gui list --id fruit
@@ -167,7 +167,7 @@ A search matches a record's other columns too:
 
 A button that moves the highlight to an item by name:
 
-```nu
+```nushell
 gui list [apple banana cherry] --id fruit
 | gui button Cherry {|| {action: update, values: {fruit: cherry}} }
 | gui debug --events [{click: button-0}]
@@ -177,7 +177,7 @@ gui list [apple banana cherry] --id fruit
 
 Tick several file names with Space or a click, then press Enter to get them back as a list:
 
-```nu
+```nushell
 ls | get name | gui list --multi | gui run | get selected
 ```
 

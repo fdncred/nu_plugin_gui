@@ -67,7 +67,7 @@ With `--walk`, the tree shows the directory and ignores the data. A relative dir
 
 The first node starts highlighted. When the tree gets new data, the highlight keeps its path. It shows the new data's node at that path, or `null` when there's none.
 
-```nu
+```nushell
 {name: demo, deps: [{name: serde, ver: 1} {name: tokio, ver: 2}]}
 | gui tree --id t
 | gui debug --events [{select: t, path: deps.1}]
@@ -88,7 +88,7 @@ In a hook, `$s.event` is `{id, kind, value}`:
 | `select` | The highlighted node changes | `--on-select` | The tree's value, `{path, value}` |
 | `submit` | A submit, which only `gui debug` sends | `--on-submit` | The node's value alone |
 
-```nu
+```nushell
 {id: t, kind: select, value: {path: "flags.fast", value: true}}
 ```
 
@@ -119,25 +119,25 @@ From `help gui tree`:
 
 Browse the config.
 
-```nu
+```nushell
 $env.config | gui tree | gui run
 ```
 
 Browse a directory with a preview pane.
 
-```nu
+```nushell
 gui split [(gui tree --walk .) (gui preview)] | gui run
 ```
 
 Highlight a node without a window.
 
-```nu
+```nushell
 ({a: {b: 1}} | gui tree --id t | gui debug --events [{select: t, path: a.b}]).values.t.value
 ```
 
 The node's value is what a `--from` widget gets:
 
-```nu
+```nushell
 {name: demo, flags: {fast: true, quiet: false}}
 | gui tree --id t
 | gui label --id shown --from t {|v| $v | to nuon }
@@ -148,7 +148,7 @@ The node's value is what a `--from` widget gets:
 
 A list of records is labelled by each item's first column, and a search opens the way to a match:
 
-```nu
+```nushell
 {deps: [{name: serde, ver: 1} {name: tokio, ver: 2}]}
 | gui search --id q
 | gui tree --id t
@@ -159,7 +159,7 @@ A list of records is labelled by each item's first column, and a search opens th
 
 A tree of the record in the highlighted table row:
 
-```nu
+```nushell
 [[name meta]; [a {size: 1}] [b {size: 2, tags: [x y]}]]
 | gui table --id t --columns [name]
 | gui tree --id meta --from t {|row| $row.meta }
@@ -170,7 +170,7 @@ A tree of the record in the highlighted table row:
 
 A file's node in a `--walk` tree:
 
-```nu
+```nushell
 gui tree --id t --walk docs/screenshots | gui debug --events [{select: t, path: ($env.PWD | path join docs screenshots tour.png)}] | get values.t.value | columns
 # => [name, type, size]
 ```

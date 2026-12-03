@@ -87,25 +87,25 @@ From `help gui preview`:
 
 A file browser with a preview pane.
 
-```nu
+```nushell
 ls | gui split [(gui table --columns [name size]) (gui preview)] | gui run
 ```
 
 Source files with numbered lines.
 
-```nu
+```nushell
 ls *.rs | gui split [(gui table --columns [name size]) (gui preview --line-numbers)] | gui run
 ```
 
 Show each keybinding's event beside the list, colored as Nushell code.
 
-```nu
+```nushell
 $env.config.keybindings | gui split [(gui table --columns [name modifier keycode]) (gui preview {|row| $row.event | to nuon --indent 2 | nu-highlight })] | gui run
 ```
 
 A row that names no file shows its fields:
 
-```nu
+```nushell
 [[name event]; [ctrl-r history]]
 | gui split [(gui table --id t) (gui preview --id p)]
 | gui debug
@@ -116,7 +116,7 @@ A row that names no file shows its fields:
 
 A folder shows its listing:
 
-```nu
+```nushell
 [[name]; [docs/screenshots]]
 | gui split [(gui table --id t) (gui preview --id p)]
 | gui debug
@@ -128,7 +128,7 @@ A folder shows its listing:
 
 A closure picks what to show for the highlighted row:
 
-```nu
+```nushell
 [[name event]; [a one] [b two]]
 | gui split [(gui table --id t) (gui preview --id p {|row| $row.event })]
 | gui debug --events [{select: t, index: 1}]
@@ -138,7 +138,7 @@ A closure picks what to show for the highlighted row:
 
 A preview that shows the file named in a textbox, cut to its first 26 bytes:
 
-```nu
+```nushell
 gui textbox --id file
 | gui preview --id p --from file --max-bytes 26
 | gui debug --events [{change: file, value: examples/tour.nu}]
@@ -148,7 +148,7 @@ gui textbox --id file
 
 A key that jumps the preview to line 40 of the highlighted file:
 
-```nu
+```nushell
 ls examples | gui split [(gui table --columns [name]) (gui preview --id p --line-numbers)] | gui bind ctrl-g {|| {action: update, scroll: {p: 40}} } | gui run
 ```
 

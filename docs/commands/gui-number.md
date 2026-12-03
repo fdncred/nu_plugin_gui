@@ -38,7 +38,7 @@ gui number [flags]
 
 `values.<id>` holds an int when every number you give the flags is an int, and a float otherwise. It's `null` while the field is empty, which is how it starts without `--value`:
 
-```nu
+```nushell
 (gui number --id n --value 3 --step 0.5 | gui debug).values.n
 # => 3.0
 ```
@@ -51,7 +51,7 @@ A hook sets the number by returning `{action: update, values: {<id>: 8}}`, with 
 
 Each edit fires a `change` event, and so does each step of the buttons or the arrow keys. `--on-change` runs with it. The value is already inside the bounds, so typing 25 into a field with `--max 10` gives:
 
-```nu
+```nushell
 {id: n, kind: change, value: 10}
 ```
 
@@ -59,7 +59,7 @@ Each edit fires a `change` event, and so does each step of the buttons or the ar
 
 Enter fires a `submit` event with the number, which `gui debug` replays with `{submit: <id>}`:
 
-```nu
+```nushell
 {id: n, kind: submit, value: 4}
 ```
 
@@ -76,7 +76,7 @@ Enter fires a `submit` event with the number, which `gui debug` replays with `{s
 
 Enter without `--on-submit` closes the window. `gui run` then returns `action: submit` with the number as `selected`, or `null` when the field is empty:
 
-```nu
+```nushell
 gui number --id n --value 4 | gui debug --events [{submit: n}] | select action selected
 # => {action: submit, selected: 4}
 ```
@@ -89,19 +89,19 @@ From `help gui number`:
 
 Ask how many.
 
-```nu
+```nushell
 gui form [(gui number --id copies --min 1 --max 99 --value 1 --label Copies)] | gui run | get values.copies
 ```
 
 A number past --max counts as --max.
 
-```nu
+```nushell
 (gui number --id n --max 10 | gui debug --events [{change: n, value: 25}]).values.n
 ```
 
 A total that follows the field through `--from`:
 
-```nu
+```nushell
 gui number --id qty --min 1 --max 99 --value 1
 | gui label --id total --from qty {|n| $'Total: ($n * 4) USD' }
 | gui debug --events [{change: qty, value: 3}]
@@ -111,7 +111,7 @@ gui number --id qty --min 1 --max 99 --value 1
 
 A button that doubles the number, which stops at `--max`:
 
-```nu
+```nushell
 gui number --id n --max 10 --value 4
 | gui button Double --id double {|s| {action: update, values: {n: ($s.values.n * 2)}} }
 | gui debug --events [{click: double} {click: double}]
@@ -121,7 +121,7 @@ gui number --id n --max 10 --value 4
 
 A button that empties the field:
 
-```nu
+```nushell
 gui number --id n --value 4
 | gui button Clear --id clear {|| {action: update, values: {n: null}} }
 | gui debug --events [{click: clear}]

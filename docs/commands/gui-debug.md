@@ -41,7 +41,7 @@ The result is the record `gui run` would return, with `action: running` while no
 | `closed` | Whether a hook or an event closed the window |
 | `live` | Whether a piped stream was still going when the events started |
 
-```nu
+```nushell
 [[name size]; [a 1] [b 2]]
 | gui table --id t
 | gui button Save --id save {|s| {action: notify, message: $'saved ($s.values.t.row.name)'} }
@@ -86,25 +86,25 @@ From `help gui debug`:
 
 Type into a textbox.
 
-```nu
+```nushell
 (gui textbox --id name | gui debug --events [{change: name, value: nu}]).values.name
 ```
 
 Press a button whose hook submits.
 
-```nu
+```nushell
 (gui button Go {|| {action: submit, selected: 42} } | gui debug --events [{click: button-0}]).selected
 ```
 
 See what each widget shows.
 
-```nu
+```nushell
 ls | gui split [(gui table) (gui preview)] | gui debug | get widgets.0.children
 ```
 
 Answer a hook's question with Cancel:
 
-```nu
+```nushell
 gui button Delete --id del {|s|
     if $s.event.kind == confirm {
         {action: notify, message: $'answer: ($s.event.value)'}
@@ -119,7 +119,7 @@ gui button Delete --id del {|s|
 
 Check a refresh hook:
 
-```nu
+```nushell
 gui label 0 --id n | gui debug {|s| {action: update, values: {n: 1}} } --events [{refresh: true}] | get values.n
 # => 1
 ```

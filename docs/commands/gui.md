@@ -6,7 +6,7 @@ The `gui` command family builds desktop windows out of Nushell pipelines. `gui` 
 
 Builders add widgets to a `gui` value, containers nest them, and [`gui run`](gui-run.md) opens the window and returns a record when it closes. [`gui debug`](gui-debug.md) runs the same GUI with no window.
 
-```nu
+```nushell
 ls | gui split [(gui table --columns [name size]) (gui preview)] | gui run | get selected.name
 ```
 
@@ -28,6 +28,6 @@ From `help gui`:
 
 Show this help and the list of gui commands.
 
-```nu
+```nushell
 gui
 ```

@@ -15,7 +15,7 @@ A label, markdown or image given its text or path as an argument shows that, unl
 
 A preview without `--from` follows the first table, tree or list.
 
-```nu
+```nushell
 gui textbox --id name | gui label --from name {|n| $'Hello, ($n)!' } | gui run
 ```
 
@@ -29,7 +29,7 @@ A builder's closure, such as the one in `gui label --from name {|n| ... }`, turn
 
 A builder doesn't read a stream piped into it. It keeps the stream and returns at once, and `gui run` shows each row as it arrives, so a table or log grows while the window is open:
 
-```nu
+```nushell
 ^tail -f app.log | gui log | gui run
 1.. | each {|i| sleep 1sec; {tick: $i, at: (date now)} } | gui table | gui run
 ```

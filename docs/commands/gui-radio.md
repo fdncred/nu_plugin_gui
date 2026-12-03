@@ -44,7 +44,7 @@ gui radio [items] [flags]
 
 `values.<id>` holds the chosen item, or its index with `--index`. It's `null` until you choose an item, which is how it starts without `--selected`. A `--selected` past the last item leaves it `null` too. `--display` changes only what each button shows, and the value is still the whole item:
 
-```nu
+```nushell
 [[name size]; [a 1] [b 2]] | gui radio --id f --display name --selected 1 | gui debug | get values.f
 # => {name: b, size: 2}
 ```
@@ -57,7 +57,7 @@ A hook sets the choice through `values` with the item or its index. An int is al
 
 Picking an item fires a `select` event, not `change`, and `--on-change` runs with it. The event's `value` is the choice before this one, `null` the first time, so read the new choice from `$s.values.<id>`. After a pick of `large` with `small` chosen, `$s.event` is:
 
-```nu
+```nushell
 {id: size, kind: select, value: small}
 ```
 
@@ -75,26 +75,26 @@ From `help gui radio`:
 
 Pick a size.
 
-```nu
+```nushell
 gui radio [small medium large] --id size --selected 1 | gui button OK {|| {action: submit} } | gui run | get values.size
 ```
 
 The value is the selected item.
 
-```nu
+```nushell
 (gui radio [small medium large] --id size --selected 2 | gui debug).values.size
 ```
 
 Items from the pipeline:
 
-```nu
+```nushell
 [small medium large] | gui radio --id size --selected 0 | gui debug | get values.size
 # => small
 ```
 
 A label that follows the choice through `--from`:
 
-```nu
+```nushell
 gui radio [small medium large] --id size --selected 0
 | gui label --id shown --from size {|v| $'size: ($v)' }
 | gui debug --events [{select: size, index: 2}]
@@ -104,7 +104,7 @@ gui radio [small medium large] --id size --selected 0
 
 A button that picks an item by name:
 
-```nu
+```nushell
 gui radio [small medium large] --id size --selected 0
 | gui button Largest --id big {|| {action: update, values: {size: large}} }
 | gui debug --events [{click: big}]

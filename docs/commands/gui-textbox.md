@@ -37,7 +37,7 @@ gui textbox [flags]
 
 `values.<id>` holds the text. It starts as `--value`, or `''` without it. `--password` hides the text on screen, and the value is still the plain text:
 
-```nu
+```nushell
 gui textbox --id pw --password | gui debug --events [{change: pw, value: hunter2}] | get values.pw
 # => hunter2
 ```
@@ -48,7 +48,7 @@ A hook sets the text by returning `{action: update, values: {<id>: 'new text'}}`
 
 Each edit fires a `change` event, and `--on-change` runs with it. In the hook, `$s.event` is:
 
-```nu
+```nushell
 {id: name, kind: change, value: Ada}
 ```
 
@@ -56,7 +56,7 @@ Each edit fires a `change` event, and `--on-change` runs with it. In the hook, `
 
 Enter in a one-line box fires a `submit` event with the same value, which `gui debug` replays with `{submit: <id>}`:
 
-```nu
+```nushell
 {id: name, kind: submit, value: Ada}
 ```
 
@@ -72,7 +72,7 @@ Enter in a one-line box fires a `submit` event with the same value, which `gui d
 
 Enter in a one-line box without `--on-submit` closes the window. `gui run` then returns `action: submit` with the text as `selected`:
 
-```nu
+```nushell
 gui textbox --id name | gui debug --events [{change: name, value: Ada} {submit: name}] | select action selected
 # => {action: submit, selected: Ada}
 ```
@@ -85,19 +85,19 @@ From `help gui textbox`:
 
 Ask for a line of text.
 
-```nu
+```nushell
 gui textbox --placeholder 'Your name' | gui run | get selected
 ```
 
 The textbox's value is its text.
 
-```nu
+```nushell
 (gui textbox --id name --value nu | gui debug).values.name
 ```
 
 A greeting that follows the box through `--from`:
 
-```nu
+```nushell
 gui textbox --id name --placeholder 'Your name'
 | gui label --id hi --from name {|n| $'Hello, ($n)!' }
 | gui debug --events [{change: name, value: Ada}]
@@ -107,7 +107,7 @@ gui textbox --id name --placeholder 'Your name'
 
 A chat line, where Enter adds the text to a log and empties the box:
 
-```nu
+```nushell
 gui log --id said
 | gui textbox --id msg --on-submit {|s| {action: update, values: {said: ($s.values.said | append $s.event.value), msg: ''}} }
 | gui debug --events [{change: msg, value: hello} {submit: msg} {change: msg, value: again} {submit: msg}]
@@ -117,7 +117,7 @@ gui log --id said
 
 A `--rows` box keeps the newlines in its text:
 
-```nu
+```nushell
 gui textbox --id notes --rows 4 | gui debug --events [{change: notes, value: "one\ntwo"}] | get values.notes | lines
 # => [one, two]
 ```

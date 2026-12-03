@@ -22,7 +22,7 @@ Everything but the refresh switch is saved in `nu_plugin_gui.json` in Nushell's 
 
 ## $env.config.plugins.gui
 
-```nu
+```nushell
 $env.config.plugins.gui = {
     theme: system           # light, dark or system
     font_size: 16           # base size in pixels, 6 to 64

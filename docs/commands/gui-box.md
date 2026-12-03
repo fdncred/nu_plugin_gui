@@ -48,13 +48,13 @@ From `help gui box`:
 
 A box of options.
 
-```nu
+```nushell
 gui box Options [(gui checkbox 'Hidden files' --id hidden) (gui switch Recursive --id rec)] | gui run
 ```
 
 The same box without a window, with the checkbox ticked:
 
-```nu
+```nushell
 gui box Options [(gui checkbox 'Hidden files' --id hidden) (gui switch Recursive --id rec)]
 | gui debug --events [{change: hidden, value: true}]
 | get values | to nuon
@@ -63,7 +63,7 @@ gui box Options [(gui checkbox 'Hidden files' --id hidden) (gui switch Recursive
 
 A box around a table, which shows the data piped in and stretches the box with it:
 
-```nu
+```nushell
 [[name]; [a] [b] [c]] | gui box Files [(gui table --id t)] | gui debug | get widgets.0.children.0.rows
 # => 3
 ```

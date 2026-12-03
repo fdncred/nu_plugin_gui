@@ -54,7 +54,7 @@ Without `--x`, the labels come from the first column. Without `--y`, the numbers
 
 A chart has no entry in `values`. `gui debug` shows how many rows it has in the `rows` column of its row in `widgets`:
 
-```nu
+```nushell
 {mon: 3, tue: 5, wed: 2} | gui chart --id week | gui debug | get widgets
 # => [[id, kind, rows]; [week, chart, 3]]
 ```
@@ -86,19 +86,19 @@ From `help gui chart`:
 
 File sizes as bars.
 
-```nu
+```nushell
 ls | where type == file | gui chart --x name --y size | gui run
 ```
 
 The biggest processes' memory as a pie.
 
-```nu
+```nushell
 ps | sort-by mem -r | first 8 | gui chart --kind pie --x name --y mem | gui run
 ```
 
 A chart of the series in the highlighted table row:
 
-```nu
+```nushell
 [[name data]; [a [[x y]; [p 1] [q 2]]] [b [[x y]; [r 3]]]]
 | gui table --id t --columns [name]
 | gui chart --id c --from t {|row| $row.data }
@@ -109,7 +109,7 @@ A chart of the series in the highlighted table row:
 
 A line chart that adds a point each second and keeps the last 30, holding them in `vars`:
 
-```nu
+```nushell
 gui chart --id pts --kind line --x n --y v | gui run --refresh 1sec {|s|
     let pts = ($s.vars.pts? | default [] | append {n: ($s.vars.pts? | default [] | length), v: (random int 0..100)} | last 30)
     {action: update, values: {pts: $pts}, vars: {pts: $pts}}
@@ -118,7 +118,7 @@ gui chart --id pts --kind line --x n --y v | gui run --refresh 1sec {|s|
 
 The same hook, run three times by `gui debug`:
 
-```nu
+```nushell
 gui chart --id pts --kind line --x n --y v
 | gui debug {|s|
     let pts = ($s.vars.pts? | default [] | append {n: ($s.vars.pts? | default [] | length), v: (random int 0..100)} | last 30)
@@ -130,7 +130,7 @@ gui chart --id pts --kind line --x n --y v
 
 Disk use by folder, in green:
 
-```nu
+```nushell
 ls | where type == dir | insert bytes {|d| du $d.name | get physical | math sum } | gui chart --x name --y bytes --color green --title 'Disk use' | gui run
 ```
 

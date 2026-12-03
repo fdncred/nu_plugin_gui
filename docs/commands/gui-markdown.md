@@ -60,7 +60,7 @@ What the view makes of the value:
 
 `values.<id>` is the Markdown source the view shows, as a string.
 
-```nu
+```nushell
 gui markdown '# Hello' --id page | gui debug | get values.page
 # => "# Hello"
 ```
@@ -87,25 +87,25 @@ From `help gui markdown`:
 
 Read a README.
 
-```nu
+```nushell
 open README.md | gui markdown | gui run
 ```
 
 Show only a README's code blocks.
 
-```nu
+```nushell
 open README.md | where element == code | gui markdown | gui run
 ```
 
 Pick a Markdown file and read it beside the list.
 
-```nu
+```nushell
 glob *.md | gui split [(gui table) (gui markdown --from table-0 {|f| open --raw $f })] | gui run
 ```
 
 A live Markdown editor, where the page on the right follows what you type on the left:
 
-```nu
+```nushell
 gui split [(gui textbox --id src --rows 20) (gui markdown --id page --from src)]
 | gui debug --events [{change: src, value: '# Hi'}]
 | get values.page
@@ -114,21 +114,21 @@ gui split [(gui textbox --id src --rows 20) (gui markdown --id page --from src)]
 
 A table turned into a Markdown table by a closure:
 
-```nu
+```nushell
 [[name size]; [a 1] [b 2]] | gui markdown --id page {|rows| $rows | to md } | gui debug | get values.page | lines
 # => ["| name | size |", "| --- | --- |", "| a | 1 |", "| b | 2 |"]
 ```
 
 `from md` rows without their file lose emphasis and block quotes:
 
-```nu
+```nushell
 "# Notes\n\nSome *emphasis*.\n\n> a quote" | from md | gui markdown --id page | gui debug | get values.page | lines
 # => ["# Notes", "", "Some emphasis.", "", "a quote"]
 ```
 
 A button that turns the page:
 
-```nu
+```nushell
 gui markdown 'Press the button' --id page
 | gui button Next {|| {action: update, values: {page: '# Page 2'}} }
 | gui debug --events [{click: button-0}]

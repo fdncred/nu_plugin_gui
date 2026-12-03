@@ -51,13 +51,13 @@ From `help gui row`:
 
 Two buttons side by side.
 
-```nu
+```nushell
 gui row [(gui button OK {|| {action: submit} } --variant primary) (gui button Cancel {|| {action: quit} })] | gui run
 ```
 
 Two fields side by side, each with its own value:
 
-```nu
+```nushell
 gui row [(gui textbox --id first --placeholder First) (gui textbox --id last --placeholder Last)]
 | gui debug --events [{change: first, value: Ada} {change: last, value: Lovelace}]
 | get values | to nuon
@@ -66,7 +66,7 @@ gui row [(gui textbox --id first --placeholder First) (gui textbox --id last --p
 
 Two tables with their own data. The left one gets two shares of the width:
 
-```nu
+```nushell
 gui row [
     ([[name]; [a] [b]] | gui table --id left --width '2fr')
     ([[pid]; [1] [2] [3]] | gui table --id right)
@@ -80,7 +80,7 @@ gui row [
 
 Wider spacing between buttons:
 
-```nu
+```nushell
 gui row --gap 24 [(gui button Back {|| }) (gui button Next {|| })] | gui run
 ```
 

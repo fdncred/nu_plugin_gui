@@ -29,7 +29,7 @@ gui bind <key> <hook>
 
 Pressing the chord runs the hook with a `key` event. In the hook, `$s.event` is:
 
-```nu
+```nushell
 {id: '', kind: key, value: ctrl-shift-x}
 ```
 
@@ -57,19 +57,19 @@ From `help gui bind`:
 
 Reload the table with ctrl-r.
 
-```nu
+```nushell
 ls | gui table | gui bind ctrl-r {|| ls } | gui run
 ```
 
 Escape closes the window.
 
-```nu
+```nushell
 (gui label hi | gui bind escape {|| {action: quit} } | gui debug --events [{key: esc}]).action
 ```
 
 What the hook gets in `$s.event`, kept in `vars` so `gui debug` shows it:
 
-```nu
+```nushell
 gui label hi
 | gui bind Shift+Ctrl+X {|s| {action: update, vars: {event: $s.event}} }
 | gui debug --events [{key: ctrl-shift-x}]
@@ -79,7 +79,7 @@ gui label hi
 
 A hook that returns plain data replaces the pipeline data, so the table reloads:
 
-```nu
+```nushell
 [[name]; [a]]
 | gui table --id t
 | gui bind ctrl-r {|| [[name]; [x] [y]] }
@@ -90,7 +90,7 @@ A hook that returns plain data replaces the pipeline data, so the table reloads:
 
 j and k move a table's highlight down and up:
 
-```nu
+```nushell
 [[n]; [a] [b] [c]]
 | gui table --id t
 | gui bind j {|s| {action: update, select: {t: {position: ($s.values.t.position + 1)}}} }
@@ -102,7 +102,7 @@ j and k move a table's highlight down and up:
 
 The later of two binds of one chord wins:
 
-```nu
+```nushell
 gui label hi --id l
 | gui bind ctrl-r {|| {action: update, values: {l: first}} }
 | gui bind ctrl-r {|| {action: update, values: {l: second}} }
@@ -113,7 +113,7 @@ gui label hi --id l
 
 Without a bind, `{key: escape}` does nothing in `gui debug`, and `{close: true}` closes the window:
 
-```nu
+```nushell
 gui label hi | gui debug --events [{key: escape}] | get action
 # => running
 gui label hi | gui debug --events [{close: true}] | get action

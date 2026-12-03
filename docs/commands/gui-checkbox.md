@@ -39,7 +39,7 @@ gui checkbox <label> [flags]
 
 `values.<id>` holds `true` or `false`. A hook sets it by returning `{action: update, values: {<id>: true}}`; see [Hooks](../hooks.md).
 
-```nu
+```nushell
 (gui checkbox Hidden --id hidden --checked | gui debug).values.hidden
 # => true
 ```
@@ -48,7 +48,7 @@ gui checkbox <label> [flags]
 
 Ticking or unticking the box fires a `change` event, and `--on-change` runs with it. In the hook, `$s.event` is:
 
-```nu
+```nushell
 {id: hidden, kind: change, value: true}
 ```
 
@@ -70,19 +70,19 @@ From `help gui checkbox`:
 
 Ask a yes/no question.
 
-```nu
+```nushell
 gui checkbox 'Include hidden files' --id hidden | gui button OK {|| {action: submit} } | gui run | get values.hidden
 ```
 
 The value of a checked box.
 
-```nu
+```nushell
 (gui checkbox Hidden --id hidden --checked | gui debug).values.hidden
 ```
 
 A label that follows the box through `--from`:
 
-```nu
+```nushell
 gui checkbox 'Show hidden files' --id hidden
 | gui label --id note --from hidden {|on| if $on { 'hidden files shown' } else { 'hidden files left out' } }
 | gui debug --events [{change: hidden, value: true}]
@@ -92,7 +92,7 @@ gui checkbox 'Show hidden files' --id hidden
 
 A button that flips the box from a hook:
 
-```nu
+```nushell
 gui checkbox Hidden --id hidden
 | gui button Flip --id flip {|s| {action: update, values: {hidden: (not $s.values.hidden)}} }
 | gui debug --events [{click: flip}]

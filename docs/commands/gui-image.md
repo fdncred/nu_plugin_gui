@@ -57,7 +57,7 @@ The image is scaled to fit the widget's width and height, keeping its shape. Wit
 
 `values.<id>` is the path as it was given, so a relative path stays relative. With no path, such as a row with neither a `path` nor a `name` column, the image has no entry in `values`.
 
-```nu
+```nushell
 gui image docs/screenshots/tour.png --id shot | gui debug | get values.shot
 # => "docs/screenshots/tour.png"
 ```
@@ -74,19 +74,19 @@ From `help gui image`:
 
 Show one image.
 
-```nu
+```nushell
 gui image logo.png --width 320 | gui run
 ```
 
 An image browser.
 
-```nu
+```nushell
 glob *.png | gui split [(gui table) (gui image --from table-0)] | gui run
 ```
 
 The image follows a list of file names:
 
-```nu
+```nushell
 ls docs/screenshots
 | get name
 | gui split [(gui list --id pics) (gui image --id shot --from pics)]
@@ -97,7 +97,7 @@ ls docs/screenshots
 
 `ls` rows give their `name` column as the path:
 
-```nu
+```nushell
 ls docs/screenshots
 | gui split [(gui table --id t --columns [name size]) (gui image --id shot --from t)]
 | gui debug --events [{select: t, index: 2}]
@@ -107,7 +107,7 @@ ls docs/screenshots
 
 A closure that builds the path from the row:
 
-```nu
+```nushell
 [[file]; [tour] [form]]
 | gui split [(gui table --id t) (gui image --id shot --from t {|row| $'docs/screenshots/($row.file).png' })]
 | gui debug --events [{select: t, index: 1}]
@@ -117,7 +117,7 @@ A closure that builds the path from the row:
 
 A button that switches between two pictures:
 
-```nu
+```nushell
 gui image docs/screenshots/tour.png --id shot
 | gui button Next {|s| {action: update, values: {shot: (if ($s.values.shot | str ends-with tour.png) { 'docs/screenshots/form.png' } else { 'docs/screenshots/tour.png' })}} }
 | gui debug --events [{click: button-0}]

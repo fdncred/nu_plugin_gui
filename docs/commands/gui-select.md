@@ -44,7 +44,7 @@ gui select [items] [flags]
 
 `values.<id>` holds the chosen item, or its index with `--index`. It's `null` until you choose an item, which is how it starts without `--selected`. A `--selected` past the last item leaves it `null` too. `--display` changes only what the dropdown shows, and the value is still the whole item:
 
-```nu
+```nushell
 [[name size]; [notes.txt 120] [todo.md 48]] | gui select --id file --display name --selected 1 | gui debug | get values.file
 # => {name: "todo.md", size: 48}
 ```
@@ -57,7 +57,7 @@ A hook sets the choice through `values` with the item or its index. An int is al
 
 Picking an item fires a `select` event, not `change`, and `--on-change` runs with it. The event's `value` is the choice before this one, `null` the first time, so read the new choice from `$s.values.<id>`. After a pick of `nuon` with `csv` chosen, `$s.event` is:
 
-```nu
+```nushell
 {id: fmt, kind: select, value: csv}
 ```
 
@@ -77,19 +77,19 @@ From `help gui select`:
 
 Pick a file from a dropdown.
 
-```nu
+```nushell
 ls | gui select --display name --placeholder 'Pick a file' --id file | gui button Open {|s| {action: submit, selected: $s.values.file} } | gui run | get selected.name
 ```
 
 With --index the value is the position.
 
-```nu
+```nushell
 (gui select [csv json nuon] --index --selected 1 --id fmt | gui debug).values.fmt
 ```
 
 The help example's button, with records in place of `ls`:
 
-```nu
+```nushell
 [[name size]; [notes.txt 120] [todo.md 48]]
 | gui select --id file --display name --placeholder 'Pick a file'
 | gui button Open --id open {|s| {action: submit, selected: $s.values.file} }
@@ -100,7 +100,7 @@ The help example's button, with records in place of `ls`:
 
 A label that follows the choice through `--from`:
 
-```nu
+```nushell
 gui select [csv json nuon] --id fmt --selected 0
 | gui label --id ext --from fmt {|f| $'saves as .($f)' }
 | gui debug --events [{select: fmt, index: 2}]
@@ -110,7 +110,7 @@ gui select [csv json nuon] --id fmt --selected 0
 
 A button that clears the choice, so the placeholder shows again:
 
-```nu
+```nushell
 gui select [csv json nuon] --id fmt --selected 1
 | gui button Clear --id clear {|| {action: update, values: {fmt: null}} }
 | gui debug --events [{click: clear}]
