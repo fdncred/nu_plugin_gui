@@ -9,7 +9,9 @@ mod r#box;
 mod button;
 mod chart;
 mod checkbox;
+mod color;
 mod column;
+mod date;
 mod debug;
 mod form;
 mod gui;
@@ -19,6 +21,7 @@ mod list;
 mod log;
 mod markdown;
 mod menu;
+mod number;
 mod panel;
 mod preview;
 mod progress;
@@ -41,7 +44,9 @@ pub use r#box::GuiBox;
 pub use button::GuiButton;
 pub use chart::GuiChart;
 pub use checkbox::GuiCheckbox;
+pub use color::GuiColor;
 pub use column::GuiColumn;
+pub use date::GuiDate;
 pub use debug::GuiDebug;
 pub use form::GuiForm;
 pub use gui::Gui;
@@ -51,6 +56,7 @@ pub use list::GuiList;
 pub use log::GuiLog;
 pub use markdown::GuiMarkdown;
 pub use menu::GuiMenu;
+pub use number::GuiNumber;
 pub use panel::GuiPanel;
 pub use preview::GuiPreview;
 pub use progress::GuiProgress;
@@ -68,13 +74,15 @@ pub use table::GuiTable;
 pub use textbox::GuiTextBox;
 pub use tree::GuiTree;
 
-use nu_plugin::EvaluatedCall;
+use nu_plugin::{EngineInterface, EvaluatedCall};
 use nu_protocol::engine::Closure;
 use nu_protocol::shell_error::generic::GenericError;
 use nu_protocol::{
-    Category, LabeledError, PipelineData, ShellError, Signature, Span, SyntaxShape, Type, Value,
+    Category, LabeledError, ListStream, PipelineData, ShellError, Signature, Span, Spanned,
+    SyntaxShape, Type, Value,
 };
 
+use crate::model::color::WidgetColor;
 use crate::model::size::Size;
 use crate::model::widget::ChoiceOptions;
 use crate::model::{GuiApp, Kind, Widget, gui_type};
@@ -147,7 +155,21 @@ pub(crate) fn input_flags(sig: Signature) -> Signature {
     .named(
         "label",
         SyntaxShape::String,
-        "Caption shown in front of the control inside `gui form`.",
+        "Caption shown above the control inside `gui form`.",
+        None,
+    )
+}
+
+/// `--color`, read by every builder that has it.
+///
+/// # Arguments
+///
+/// * `what` - what the color is for, which starts the flag's description
+pub(crate) fn color_flag(sig: Signature, what: &str) -> Signature {
+    sig.named(
+        "color",
+        SyntaxShape::String,
+        format!("{what}: a name (red, green, blue, primary, danger, muted, ...) or '#rrggbb'."),
         None,
     )
 }
@@ -180,6 +202,8 @@ pub(crate) fn source_arg(sig: Signature, desc: &str) -> Signature {
 pub(crate) struct Build {
     pub app: GuiApp,
     pub widget: Widget,
+    /// A stream piped in, kept unread by [`Build::finish`].
+    stream: Option<ListStream>,
     span: Span,
 }
 
@@ -191,11 +215,16 @@ impl Build {
         kind: Kind,
     ) -> Result<Self, ShellError> {
         let span = call.head;
-        let app = GuiApp::from_input(input, span)?;
+        let (app, stream) = GuiApp::from_input(input, kind.reads_text(), span)?;
         let (id, auto) = app.next_id(prefix, call.get_flag("id")?, span)?;
         let mut widget = Widget::new(id, auto, kind);
         apply_common(call, &mut widget)?;
-        Ok(Self { app, widget, span })
+        Ok(Self {
+            app,
+            widget,
+            stream,
+            span,
+        })
     }
 
     /// Like [`Build::new`], for containers: the children positional at
@@ -215,9 +244,18 @@ impl Build {
     }
 
     /// Append the widget and return the extended `gui` value.
-    pub fn finish(mut self) -> Result<PipelineData, LabeledError> {
+    ///
+    /// # Errors
+    ///
+    /// When a piped stream can't be kept (see [`crate::stream::finish`]).
+    pub fn finish(mut self, engine: &EngineInterface) -> Result<PipelineData, LabeledError> {
         self.app.push(self.widget);
-        Ok(self.app.into_pipeline(self.span))
+        Ok(crate::stream::finish(
+            engine,
+            self.app,
+            self.stream,
+            self.span,
+        )?)
     }
 }
 
@@ -256,6 +294,15 @@ fn apply_common(call: &EvaluatedCall, widget: &mut Widget) -> Result<(), ShellEr
     }
     widget.from = call.get_flag("from")?;
     widget.disabled = call.has_flag("disabled")?;
+    if let Some(color) = call.get_flag::<Spanned<String>>("color")? {
+        widget.color = Some(WidgetColor::parse(&color.item).ok_or_else(|| {
+            ShellError::Generic(GenericError::new(
+                "Invalid --color",
+                WidgetColor::HELP,
+                color.span,
+            ))
+        })?);
+    }
     Ok(())
 }
 

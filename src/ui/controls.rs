@@ -5,25 +5,70 @@
 //! time a row is drawn; a table's other cells and its headers take
 //! `color_config`'s colors, as `table` draws them.
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::component::checkbox::Checkbox;
 use gpui::component::list::{ListDelegate, ListItem, ListState};
+use gpui::component::searchable_list::SearchableListItem;
 use gpui::component::table::{Column, ColumnSort, TableDelegate, TableState};
 use gpui::component::{ActiveTheme as _, IndexPath, h_flex};
 use gpui::prelude::FluentBuilder as _;
-use gpui::{App, Context, IntoElement, ParentElement, Styled, Window, div, px};
+use gpui::{
+    App, Bounds, Context, Div, InteractiveElement as _, IntoElement, ParentElement, Pixels,
+    SharedString, StatefulInteractiveElement as _, Styled, Window, div, px,
+};
 use nu_protocol::{Config, Value};
 
+use crate::model::ansi;
 use crate::model::ls_colors::{self, FileColors, FileRef, NameStyles};
+use crate::model::paint::Spans;
+use crate::model::session::Sort;
 use crate::model::text;
 use crate::model::type_colors::TypeColors;
 use crate::ui::style::{self, Backdrop, Surface};
 
 /// Toggle a check box: the row's index in the full data and its new state.
 pub type OnCheck = Rc<dyn Fn(usize, bool, &mut Window, &mut App)>;
+
+/// Sort a table by a column, or put it back in data order (`None`).
+pub type OnSort = Rc<dyn Fn(Option<Sort>, &mut Window, &mut App)>;
+
+/// One item of a `gui select` dropdown. Its value is its index in the
+/// widget's data, so two items that show the same text stay apart.
+#[derive(Debug, Clone)]
+pub struct Choice {
+    index: usize,
+    title: SharedString,
+}
+
+impl Choice {
+    /// The dropdown items for the texts of a select's data, in order.
+    pub fn all(texts: Vec<String>) -> Vec<Self> {
+        texts
+            .into_iter()
+            .enumerate()
+            .map(|(index, text)| Self {
+                index,
+                title: text.into(),
+            })
+            .collect()
+    }
+}
+
+impl SearchableListItem for Choice {
+    type Value = usize;
+
+    fn title(&self) -> SharedString {
+        self.title.clone()
+    }
+
+    fn value(&self) -> &usize {
+        &self.index
+    }
+}
 
 /// The width of the check box column a `--multi` table starts with.
 const CHECK_COLUMN_WIDTH: f32 = 36.0;
@@ -65,6 +110,72 @@ impl<'a> Rows<'a> {
     }
 }
 
+/// The rows, cells, items and menu entries drawn in a frame while the
+/// inspector is open: the widget's id, what the part is, and where it was
+/// drawn, cut to what shows.
+pub type Parts = Vec<(String, String, Bounds<Pixels>)>;
+
+/// Tells the inspector where a widget's rows, cells or items were drawn.
+#[derive(Clone)]
+pub struct PartRecorder {
+    id: String,
+    frame: Rc<RefCell<Parts>>,
+}
+
+impl PartRecorder {
+    /// A recorder for widget `id`'s parts, into the inspector's `frame`.
+    pub fn new(id: &str, frame: Rc<RefCell<Parts>>) -> Self {
+        Self {
+            id: id.to_string(),
+            frame,
+        }
+    }
+
+    /// Whether it records into `frame`.
+    pub fn records_into(&self, frame: &Rc<RefCell<Parts>>) -> bool {
+        Rc::ptr_eq(&self.frame, frame)
+    }
+}
+
+/// `wrapper` around one part of a widget: it reports where its only child
+/// was drawn as `part` when `recorder` is given. The wrapper is drawn
+/// either way, so opening the inspector moves nothing.
+pub fn part(wrapper: Div, recorder: Option<&PartRecorder>, part: impl FnOnce() -> String) -> Div {
+    let Some(recorder) = recorder else {
+        return wrapper;
+    };
+    let frame = recorder.frame.clone();
+    let id = recorder.id.clone();
+    let part = part();
+    on_drawn(wrapper, move |shown| {
+        frame.borrow_mut().push((id.clone(), part.clone(), shown));
+    })
+}
+
+/// `wrapper`, calling `report` with where its only child was drawn, cut to
+/// what shows. A child scrolled out of its parent still has bounds there,
+/// so one that doesn't show at all isn't reported.
+pub fn on_drawn(wrapper: Div, report: impl Fn(Bounds<Pixels>) + 'static) -> Div {
+    wrapper.on_children_prepainted(move |children, window, _| {
+        let Some(bounds) = children.first() else {
+            return;
+        };
+        let shown = bounds.intersect(&window.content_mask().bounds);
+        if shown.size.width > px(0.) && shown.size.height > px(0.) {
+            report(shown);
+        }
+    })
+}
+
+/// A cell's text as the inspector names it: cut to `PART_TEXT` characters.
+fn part_text(text: &str) -> String {
+    const PART_TEXT: usize = 40;
+    match text.char_indices().nth(PART_TEXT) {
+        Some((cut, _)) => format!("{}…", &text[..cut]),
+        None => text.to_string(),
+    }
+}
+
 /// Rows of a `gui table`.
 pub struct RowsDelegate {
     pub columns: Vec<String>,
@@ -79,17 +190,17 @@ pub struct RowsDelegate {
     room: f32,
     /// The widths the columns are drawn at: `natural` spread across `room`.
     widths: Vec<f32>,
-    /// The column the rows are sorted by, by name, so the sort stays when
-    /// new rows arrive.
-    sort: Option<(String, ColumnSort)>,
-    /// Display text per visible row and column.
+    /// The column the session sorted the rows by, for the header's arrows.
+    sort: Option<Sort>,
+    /// Display text per visible row and column, without ANSI escapes.
     cells: Vec<Vec<String>>,
+    /// The colors each cell's ANSI escapes ask for, by visible row and
+    /// column. Empty when no cell has escapes.
+    painted: Vec<Vec<Spans>>,
     /// The cell values, for sorting by value instead of by text.
     raw: Vec<Vec<Value>>,
     /// Each visible row's index in the full data.
     pub source: Vec<usize>,
-    /// The order rows arrived in, to undo a sort.
-    original: Vec<usize>,
     numeric: Vec<bool>,
     /// The file each visible row's cells name, by column, for the cells
     /// drawn in their `LS_COLORS`. Empty when no column holds paths.
@@ -101,6 +212,9 @@ pub struct RowsDelegate {
     pub multi: bool,
     pub checked: BTreeSet<usize>,
     pub on_check: Option<OnCheck>,
+    pub on_sort: Option<OnSort>,
+    /// Set while the inspector is open, to tell it where cells are drawn.
+    pub parts: Option<PartRecorder>,
 }
 
 impl RowsDelegate {
@@ -120,9 +234,9 @@ impl RowsDelegate {
             widths: Vec::new(),
             sort: None,
             cells: Vec::new(),
+            painted: Vec::new(),
             raw: Vec::new(),
             source: Vec::new(),
-            original: Vec::new(),
             numeric: Vec::new(),
             files: Vec::new(),
             names: colors.map(NameStyles::new),
@@ -131,10 +245,13 @@ impl RowsDelegate {
             multi,
             checked: BTreeSet::new(),
             on_check,
+            on_sort: None,
+            parts: None,
         }
     }
 
-    /// Load the visible rows, in the order the table is sorted by.
+    /// Load the visible rows, in the order they show: the session sorts
+    /// them (see [`RowsDelegate::set_sort`]).
     ///
     /// Column widths follow the content without jumping: they are measured
     /// afresh when the columns or the font size change, and otherwise only
@@ -177,13 +294,33 @@ impl RowsDelegate {
             })
             .unzip();
         self.raw = raw;
+        self.painted.clear();
+        let width = self.columns.len();
+        let height = self.raw.len();
+        let painted = &mut self.painted;
         self.cells = self
             .raw
             .iter()
-            .map(|row| row.iter().map(|v| text::cell_text(v, config)).collect())
+            .enumerate()
+            .map(|(r, row)| {
+                row.iter()
+                    .enumerate()
+                    .map(|(c, v)| {
+                        let text = text::cell_text(v, config);
+                        let Some(colored) = ansi::parse(&text) else {
+                            return text;
+                        };
+                        let (text, spans) = colored.into_parts();
+                        if painted.is_empty() {
+                            *painted = vec![vec![Spans::new(); width]; height];
+                        }
+                        painted[r][c] = spans;
+                        text
+                    })
+                    .collect()
+            })
             .collect();
         self.source = source;
-        self.original = (0..self.source.len()).collect();
         self.files = self.load_files(rows);
         self.numeric = (0..self.columns.len())
             .map(|c| {
@@ -222,12 +359,36 @@ impl RowsDelegate {
         }
         self.font_size = font_size;
         self.widths = self.layout();
-        self.sort = self
-            .sort
-            .take()
-            .filter(|(name, _)| self.columns.contains(name));
-        if let Some((name, sort)) = self.sort.clone() {
-            self.sort_by(&name, sort);
+    }
+
+    /// Show the arrows of the column the session sorted the rows by.
+    pub fn set_sort(&mut self, sort: Option<Sort>) {
+        self.sort = sort;
+    }
+
+    /// Ask the session to sort by column `name` as `sort` says.
+    fn request_sort(&self, name: &str, sort: ColumnSort, window: &mut Window, cx: &mut App) {
+        let Some(on_sort) = self.on_sort.clone() else {
+            return;
+        };
+        let sort = match sort {
+            ColumnSort::Default => None,
+            ColumnSort::Ascending | ColumnSort::Descending => Some(Sort {
+                column: name.to_string(),
+                descending: sort == ColumnSort::Descending,
+            }),
+        };
+        // The table is being updated when it asks; the session's answer
+        // updates it again, so that waits until this update is over.
+        window.defer(cx, move |window, cx| on_sort(sort, window, cx));
+    }
+
+    /// How column `name` is sorted, as the header arrows show it.
+    fn column_sort(&self, name: &str) -> ColumnSort {
+        match &self.sort {
+            Some(sort) if sort.column == name && sort.descending => ColumnSort::Descending,
+            Some(sort) if sort.column == name => ColumnSort::Ascending,
+            _ => ColumnSort::Default,
         }
     }
 
@@ -268,24 +429,6 @@ impl RowsDelegate {
         self.natural = data.to_vec();
         self.widths = data.to_vec();
         self.sized_by_user = true;
-    }
-
-    /// Sort the loaded rows by the column `name`, and remember the sort for
-    /// rows that arrive later. `ColumnSort::Default` puts them back in the
-    /// order they arrived and forgets it.
-    pub fn sort_by(&mut self, name: &str, sort: ColumnSort) {
-        let Some(c) = self.columns.iter().position(|col| col == name) else {
-            return;
-        };
-        let order = sort_order(&self.raw, c, sort, &self.original);
-        self.cells = permute(std::mem::take(&mut self.cells), &order);
-        self.raw = permute(std::mem::take(&mut self.raw), &order);
-        if !self.files.is_empty() {
-            self.files = permute(std::mem::take(&mut self.files), &order);
-        }
-        self.source = order.iter().map(|i| self.source[*i]).collect();
-        self.original = order.iter().map(|i| self.original[*i]).collect();
-        self.sort = (sort != ColumnSort::Default).then(|| (name.to_string(), sort));
     }
 
     /// The files the visible rows name, for the columns that hold paths in
@@ -347,10 +490,7 @@ impl TableDelegate for RowsDelegate {
         }
         let c = col_ix - self.offset();
         let name = self.columns.get(c).cloned().unwrap_or_default();
-        let sort = match &self.sort {
-            Some((sorted, sort)) if *sorted == name => *sort,
-            _ => ColumnSort::Default,
-        };
+        let sort = self.column_sort(&name);
         let col = Column::new(name.clone(), name)
             .width(px(self.widths.get(c).copied().unwrap_or(100.)))
             .sort(sort);
@@ -368,20 +508,22 @@ impl TableDelegate for RowsDelegate {
         _window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
+        let source = self.source.get(row_ix).copied().unwrap_or(0);
         if self.multi && col_ix == 0 {
-            let source = self.source.get(row_ix).copied().unwrap_or(0);
             let on_check = self.on_check.clone();
-            return div()
-                .child(
-                    Checkbox::new(("check", row_ix))
-                        .checked(self.checked.contains(&source))
-                        .on_click(move |on: &bool, window, cx| {
-                            if let Some(f) = &on_check {
-                                f(source, *on, window, cx);
-                            }
-                        }),
-                )
-                .into_any_element();
+            return part(div().w_full(), self.parts.as_ref(), || {
+                format!("row {source} (position {row_ix}), its check box")
+            })
+            .child(
+                Checkbox::new(("check", row_ix))
+                    .checked(self.checked.contains(&source))
+                    .on_click(move |on: &bool, window, cx| {
+                        if let Some(f) = &on_check {
+                            f(source, *on, window, cx);
+                        }
+                    }),
+            )
+            .into_any_element();
         }
         let c = col_ix - self.offset();
         let text = self
@@ -396,16 +538,33 @@ impl TableDelegate for RowsDelegate {
             (Some(names), Some(file)) => names.style(file.target(), file.kind()),
             _ => value.and_then(|v| self.types.style(v)),
         };
+        // Only the inspector names cells.
+        let label = self.parts.as_ref().map(|_| part_text(&text));
         let theme = cx.theme();
         let backdrop = Backdrop::cached(&mut self.backdrop, Surface::TableRow, theme);
-        div()
-            .w_full()
-            .truncate()
-            .when(self.numeric.get(c).copied().unwrap_or(false), |d| {
-                d.text_right()
-            })
-            .child(style::styled_from(text, 0, cell_style, theme, &backdrop))
-            .into_any_element()
+        let drawn = match self.painted.get(row_ix).and_then(|r| r.get(c)) {
+            Some(spans) if !spans.is_empty() => {
+                style::painted(text, spans, cell_style, theme, &backdrop)
+            }
+            _ => style::styled_from(text, 0, cell_style, theme, &backdrop),
+        };
+        let name = self.columns.get(c).map_or("", String::as_str);
+        part(div().w_full(), self.parts.as_ref(), || {
+            format!(
+                "row {source} (position {row_ix}), column {name}: {}",
+                label.unwrap_or_default()
+            )
+        })
+        .child(
+            div()
+                .w_full()
+                .truncate()
+                .when(self.numeric.get(c).copied().unwrap_or(false), |d| {
+                    d.text_right()
+                })
+                .child(drawn),
+        )
+        .into_any_element()
     }
 
     fn render_th(
@@ -418,56 +577,54 @@ impl TableDelegate for RowsDelegate {
         let header = self.types.named("header");
         let theme = cx.theme();
         let backdrop = Backdrop::new(Surface::TableHeader, theme);
+        // Clicking the name sorts too, in the order the arrows go: down,
+        // up, then back to data order.
+        let next = match self.column_sort(&name) {
+            ColumnSort::Default => ColumnSort::Descending,
+            ColumnSort::Descending => ColumnSort::Ascending,
+            ColumnSort::Ascending => ColumnSort::Default,
+        };
+        let sortable = !(self.multi && col_ix == 0) && self.on_sort.is_some();
+        let on_sort = self.on_sort.clone();
         div()
+            .id(("th", col_ix))
             .w_full()
-            .child(style::styled_from(name, 0, header, theme, &backdrop))
+            .when(sortable, |d| d.cursor_pointer())
+            .child(style::styled_from(
+                name.clone(),
+                0,
+                header,
+                theme,
+                &backdrop,
+            ))
+            .when_some(on_sort.filter(|_| sortable), move |d, on_sort| {
+                d.on_click(move |_, window, cx| {
+                    let sort = match next {
+                        ColumnSort::Default => None,
+                        ColumnSort::Ascending | ColumnSort::Descending => Some(Sort {
+                            column: name.clone(),
+                            descending: next == ColumnSort::Descending,
+                        }),
+                    };
+                    on_sort(sort, window, cx);
+                })
+            })
     }
 
     fn perform_sort(
         &mut self,
         col_ix: usize,
         sort: ColumnSort,
-        _window: &mut Window,
-        _cx: &mut Context<TableState<Self>>,
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
     ) {
         if self.multi && col_ix == 0 {
             return;
         }
-        if let Some(name) = self.columns.get(col_ix - self.offset()).cloned() {
-            self.sort_by(&name, sort);
+        if let Some(name) = self.columns.get(col_ix - self.offset()) {
+            self.request_sort(name, sort, window, cx);
         }
     }
-}
-
-/// The order of `raw`'s rows sorted by column `column`: by value up or
-/// down, or back to the order they arrived in, which `original` holds.
-/// Equal values keep their order.
-///
-/// # Returns
-///
-/// `order[i]` is the index of the row that goes at `i`.
-fn sort_order(
-    raw: &[Vec<Value>],
-    column: usize,
-    sort: ColumnSort,
-    original: &[usize],
-) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..raw.len()).collect();
-    let cell = |row: usize| raw.get(row).and_then(|r| r.get(column));
-    match sort {
-        ColumnSort::Default => order.sort_by_key(|i| original.get(*i).copied().unwrap_or(*i)),
-        ColumnSort::Ascending | ColumnSort::Descending => order.sort_by(|a, b| {
-            let ord = cell(*a)
-                .partial_cmp(&cell(*b))
-                .unwrap_or(std::cmp::Ordering::Equal);
-            if sort == ColumnSort::Descending {
-                ord.reverse()
-            } else {
-                ord
-            }
-        }),
-    }
-    order
 }
 
 /// `natural` widths after new rows: each column as wide as it was or as its
@@ -479,31 +636,52 @@ fn grown_widths(old: &[f32], measured: Vec<f32>) -> Vec<f32> {
     old.iter().zip(measured).map(|(a, b)| a.max(b)).collect()
 }
 
-/// Column widths that fill `room`: the extra width shared in proportion to
-/// each column's own, so a wide column grows most. Columns that already
-/// fill it keep their widths, and the table scrolls sideways.
+/// The narrowest a column gets when a table shrinks to fit its pane.
+const SHRINK_FLOOR: f32 = 120.0;
+
+/// Column widths that fill `room`. Extra width is shared in proportion to
+/// each column's own, so a wide column grows most. When the columns are
+/// too wide, the widest are cut to one width so they fit, their text
+/// ending in an ellipsis, and none goes below [`SHRINK_FLOOR`]; past that
+/// the table scrolls sideways.
 fn fill_widths(natural: &[f32], room: f32) -> Vec<f32> {
     let total: f32 = natural.iter().sum();
-    if total <= 0.0 || room <= total {
+    if total <= 0.0 || room <= 0.0 {
         return natural.to_vec();
     }
-    let scale = room / total;
-    natural.iter().map(|w| (w * scale).floor()).collect()
+    if room >= total {
+        let scale = room / total;
+        return natural.iter().map(|w| (w * scale).floor()).collect();
+    }
+    let cap = shrink_cap(natural, total, room).max(SHRINK_FLOOR);
+    natural.iter().map(|w| w.min(cap).floor()).collect()
 }
 
-/// `items` in `order`, where `order[i]` is the index of the item that goes
-/// at `i`. Moves the items rather than copying them.
-fn permute<T>(items: Vec<T>, order: &[usize]) -> Vec<T> {
-    let mut slots: Vec<Option<T>> = items.into_iter().map(Some).collect();
-    order
-        .iter()
-        .filter_map(|i| slots.get_mut(*i).and_then(Option::take))
-        .collect()
+/// The width that, with every column wider than it cut to it, makes the
+/// columns `room` wide in all.
+fn shrink_cap(natural: &[f32], total: f32, room: f32) -> f32 {
+    let mut widest = natural.to_vec();
+    widest.sort_by(|a, b| b.total_cmp(a));
+    // With the `cut` widest columns at `cap`, the rest keep `rest`.
+    let mut rest = total;
+    for (i, w) in widest.iter().enumerate() {
+        rest -= w;
+        let cut = (i + 1) as f32;
+        let cap = (room - rest) / cut;
+        if cap >= widest.get(i + 1).copied().unwrap_or(0.0) {
+            return cap;
+        }
+    }
+    0.0
 }
 
 /// Items of a `gui list`.
 pub struct ItemsDelegate {
     pub items: Vec<String>,
+    /// The value each item shows, for its `color_config` color when it
+    /// names no file.
+    values: Vec<Value>,
+    types: Arc<TypeColors>,
     /// The file each item shows, drawn in its `LS_COLORS`. Empty when file
     /// names are drawn plain.
     files: Vec<Option<FileRef>>,
@@ -515,13 +693,22 @@ pub struct ItemsDelegate {
     pub multi: bool,
     pub checked: BTreeSet<usize>,
     pub on_check: Option<OnCheck>,
+    /// Set while the inspector is open, to tell it where items are drawn.
+    pub parts: Option<PartRecorder>,
 }
 
 impl ItemsDelegate {
     /// `colors` is `None` when file names are drawn plain.
-    pub fn new(multi: bool, on_check: Option<OnCheck>, colors: Option<FileColors>) -> Self {
+    pub fn new(
+        multi: bool,
+        on_check: Option<OnCheck>,
+        colors: Option<FileColors>,
+        types: Arc<TypeColors>,
+    ) -> Self {
         Self {
             items: Vec::new(),
+            values: Vec::new(),
+            types,
             files: Vec::new(),
             names: colors.map(NameStyles::new),
             backdrop: None,
@@ -530,6 +717,7 @@ impl ItemsDelegate {
             multi,
             checked: BTreeSet::new(),
             on_check,
+            parts: None,
         }
     }
 
@@ -544,11 +732,15 @@ impl ItemsDelegate {
     pub fn load(&mut self, rows: Rows<'_>, display: Option<&str>, config: &Config) {
         let colored = self.names.is_some();
         let count = rows.visible.len();
+        let nothing = Value::nothing(nu_protocol::Span::unknown());
         self.items = Vec::with_capacity(count);
+        self.values = Vec::with_capacity(count);
         self.source = Vec::with_capacity(count);
         self.files = Vec::with_capacity(if colored { count } else { 0 });
         for (i, item) in rows.shown() {
-            self.items.push(text::item_text(item, display, config));
+            let shown = text::item_value(item, display).unwrap_or(&nothing);
+            self.items.push(text::cell_text(shown, config));
+            self.values.push(shown.clone());
             self.source.push(i);
             if colored {
                 self.files
@@ -578,9 +770,9 @@ impl ListDelegate for ItemsDelegate {
         let text = self.items.get(ix.row)?.clone();
         let source = self.source.get(ix.row).copied()?;
         let file = self.files.get(ix.row).and_then(Option::as_ref);
-        let name_style = match (&mut self.names, file) {
+        let item_style = match (&mut self.names, file) {
             (Some(names), Some(file)) => names.style(file.target(), file.kind()),
-            _ => None,
+            _ => self.values.get(ix.row).and_then(|v| self.types.style(v)),
         };
         let theme = cx.theme();
         let backdrop = Backdrop::cached(&mut self.backdrop, Surface::ListRow, theme);
@@ -597,11 +789,12 @@ impl ListDelegate for ItemsDelegate {
                     }),
             );
         }
-        Some(
-            ListItem::new(ix)
-                .selected(self.selected == Some(ix))
-                .child(row.child(style::styled_from(text, 0, name_style, theme, &backdrop))),
-        )
+        let wrapper = part(div().w_full(), self.parts.as_ref(), || {
+            format!("item {source} (position {}): {}", ix.row, part_text(&text))
+        });
+        Some(ListItem::new(ix).selected(self.selected == Some(ix)).child(
+            wrapper.child(row.child(style::styled_from(text, 0, item_style, theme, &backdrop))),
+        ))
     }
 
     fn set_selected_index(
@@ -622,11 +815,8 @@ mod tests {
 
     use nu_protocol::{Config, Record, Value};
 
-    use gpui::component::table::ColumnSort;
-
     use super::{
-        ItemsDelegate, Rows, RowsDelegate, TABLE_CHROME, fill_widths, grown_widths, permute,
-        sort_order,
+        ItemsDelegate, Rows, RowsDelegate, TABLE_CHROME, fill_widths, grown_widths, part_text,
     };
     use crate::model::ls_colors::{FileColors, FileRef};
 
@@ -654,12 +844,6 @@ mod tests {
                     .collect()
             })
             .collect()
-    }
-
-    #[test]
-    fn permute_moves_items_into_the_order() {
-        let items = vec!["a".to_string(), "b".to_string(), "c".to_string()];
-        assert_eq!(permute(items, &[2, 0, 1]), ["c", "a", "b"]);
     }
 
     #[test]
@@ -697,6 +881,33 @@ mod tests {
     }
 
     #[test]
+    fn the_inspector_names_long_cells_by_their_start() {
+        assert_eq!(part_text("short"), "short");
+        let long = "é".repeat(45);
+        assert_eq!(part_text(&long), format!("{}…", "é".repeat(40)));
+    }
+
+    #[test]
+    fn a_cells_escapes_color_it_and_leave_its_text() {
+        let rows = [Value::test_record(nu_protocol::record! {
+            "op" => Value::test_string("call"),
+            "args" => Value::test_string("\x1b[96mdecl 3\x1b[0m"),
+        })];
+        let mut table = RowsDelegate::new(false, None, None, Arc::default());
+        table.load(Rows::new(&rows, &[0], &[]), None, &Config::default(), 15.0);
+        assert_eq!(table.cells, [["call", "decl 3"]]);
+        assert!(table.painted[0][0].is_empty());
+        assert_eq!(table.painted[0][1].len(), 1);
+        assert_eq!(table.painted[0][1][0].0, 0..6);
+
+        let plain = [Value::test_record(nu_protocol::record! {
+            "op" => Value::test_string("call"),
+        })];
+        table.load(Rows::new(&plain, &[0], &[]), None, &Config::default(), 15.0);
+        assert!(table.painted.is_empty(), "nothing to paint");
+    }
+
+    #[test]
     fn rows_past_the_end_are_skipped_in_step() {
         let rows = [file_row("a.rs", Some("file"))];
         let config = Config::default();
@@ -708,7 +919,7 @@ mod tests {
         assert_eq!(table.cells.len(), 1);
         assert_eq!(targets(&table.files), [[Some("a.rs"), None, None]]);
 
-        let mut list = ItemsDelegate::new(false, None, colors());
+        let mut list = ItemsDelegate::new(false, None, colors(), Arc::default());
         list.load(shown, None, &config);
         assert_eq!(list.items, ["a.rs"]);
         assert_eq!(list.source, [0]);
@@ -719,7 +930,7 @@ mod tests {
             .collect();
         assert_eq!(files, [Some("a.rs")]);
 
-        let mut plain = ItemsDelegate::new(false, None, None);
+        let mut plain = ItemsDelegate::new(false, None, None, Arc::default());
         plain.load(shown, Some("type"), &config);
         assert_eq!(plain.items, ["file"]);
         assert!(plain.files.is_empty(), "no LS_COLORS, no lookups");
@@ -730,46 +941,6 @@ mod tests {
         row.push("n", Value::test_int(n));
         row.push("text", Value::test_string("x".repeat(n as usize)));
         Value::test_record(row)
-    }
-
-    #[test]
-    fn rows_sort_by_value_and_back_to_arrival() {
-        let raw = vec![
-            vec![Value::test_int(2)],
-            vec![Value::test_int(3)],
-            vec![Value::test_int(1)],
-        ];
-        let arrival = [0, 1, 2];
-        assert_eq!(
-            sort_order(&raw, 0, ColumnSort::Ascending, &arrival),
-            [2, 0, 1]
-        );
-        assert_eq!(
-            sort_order(&raw, 0, ColumnSort::Descending, &arrival),
-            [1, 0, 2]
-        );
-        assert_eq!(
-            sort_order(&raw, 0, ColumnSort::Default, &[2, 0, 1]),
-            [1, 2, 0]
-        );
-    }
-
-    #[test]
-    fn a_sort_stays_when_new_rows_arrive() {
-        let config = Config::default();
-        let mut table = RowsDelegate::new(false, None, None, Arc::default());
-        let first = [sized(1), sized(3), sized(2)];
-        table.load(Rows::new(&first, &[0, 1, 2], &[]), None, &config, 15.0);
-        table.sort_by("n", ColumnSort::Descending);
-        assert_eq!(table.source, [1, 2, 0]);
-
-        let next = [sized(5), sized(4), sized(6)];
-        table.load(Rows::new(&next, &[0, 1, 2], &[]), None, &config, 15.0);
-        assert_eq!(table.source, [2, 0, 1], "still biggest first");
-        table.sort_by("n", ColumnSort::Default);
-        assert_eq!(table.source, [0, 1, 2]);
-        table.load(Rows::new(&next, &[0, 1, 2], &[]), None, &config, 15.0);
-        assert_eq!(table.source, [0, 1, 2], "the default sort is forgotten");
     }
 
     #[test]
@@ -804,8 +975,24 @@ mod tests {
         assert_eq!(
             fill_widths(&[100.0, 50.0], 120.0),
             [100.0, 50.0],
-            "too narrow"
+            "narrow columns aren't cut"
         );
+        assert_eq!(
+            fill_widths(&[56.0, 168.0, 420.0, 206.0], 640.0),
+            [56.0, 168.0, 210.0, 206.0],
+            "the widest is cut to fit"
+        );
+        assert_eq!(
+            fill_widths(&[400.0, 300.0, 50.0], 450.0),
+            [200.0, 200.0, 50.0],
+            "two wide ones share the cut"
+        );
+        assert_eq!(
+            fill_widths(&[400.0, 300.0, 50.0], 200.0),
+            [120.0, 120.0, 50.0],
+            "never below the floor"
+        );
+        assert_eq!(fill_widths(&[400.0], -10.0), [400.0], "not measured yet");
 
         let config = Config::default();
         let mut table = RowsDelegate::new(true, None, None, Arc::default());

@@ -45,6 +45,19 @@ pub fn parse(text: &str) -> Option<Painted> {
     Some(Painted::new(painter.text, painter.spans))
 }
 
+/// `text` as it shows, without its escapes, for searching and sorting what
+/// a table cell draws in color.
+///
+/// # Returns
+///
+/// The visible text; `text` itself when it has no escapes.
+pub fn strip(text: String) -> String {
+    match parse(&text) {
+        Some(painted) => painted.into_parts().0,
+        None => text,
+    }
+}
+
 /// Collects the visible text and closes a style run at each SGR sequence.
 struct Painter {
     text: String,
@@ -278,6 +291,12 @@ mod tests {
         let painted = parse("\x1b[>4;2ma\x1b[?1mb\x1b[31mc").expect("escapes");
         assert_eq!(painted.text(), "abc");
         assert_eq!(painted.spans(), &vec![(2..3, fg(Color::Red))]);
+    }
+
+    #[test]
+    fn stripping_keeps_the_visible_text() {
+        assert_eq!(strip("\x1b[96mcall\x1b[0m decl 3".into()), "call decl 3");
+        assert_eq!(strip("plain\r\n".into()), "plain\r\n", "untouched");
     }
 
     #[test]

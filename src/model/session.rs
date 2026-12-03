@@ -7,21 +7,25 @@
 //! from the session's state. Keeping this free of GPUI lets the whole
 //! interaction model be tested without a window.
 
-use std::collections::{BTreeSet, HashMap};
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use nu_protocol::engine::Closure;
 use nu_protocol::{Config, Record, Span, Value};
 
-use super::app::GuiApp;
-use super::hooks::{self, Level, MarkdownPage, Notice, Outcome, Update};
+use super::ansi;
+use super::app::{GuiApp, MAX_ROWS};
+use super::hooks::{self, Level, MarkdownPage, Notice, Outcome, Question, RowPick, Update};
 use super::ls_colors::FileColors;
+use super::markdown;
+use super::pickers;
 use super::text;
 use super::theme::ThemeChoice;
 use super::tree::{self, TreeNode};
 use super::type_colors::TypeColors;
-use super::widget::{Kind, LabelPlacement, Widget};
+use super::widget::{Kind, LabelPlacement, TableOptions, Widget};
 
 /// Something the user did.
 #[derive(Debug, Clone)]
@@ -40,6 +44,8 @@ pub enum Event {
     Check(String, usize, bool),
     /// A tab bar switched pages. The id is the bar's first tab.
     Page(String, usize),
+    /// A table was sorted by a column, or put back in data order (`None`).
+    Sort(String, Option<Sort>),
     Focus(String),
     /// A key chord was pressed that a `gui bind` or menu item may claim.
     Key(String),
@@ -47,6 +53,8 @@ pub enum Event {
     Menu(String, Vec<usize>),
     /// `gui run --refresh` ticked.
     Refresh,
+    /// OK (`true`) or Cancel on the question a hook asked.
+    Confirm(bool),
     /// The user closed the window.
     Close,
 }
@@ -61,6 +69,7 @@ impl Event {
             | Event::Highlight(id, _)
             | Event::HighlightPath(id, _)
             | Event::Check(id, _, _)
+            | Event::Sort(id, _)
             | Event::Focus(id) => Some(id),
             _ => None,
         }
@@ -89,6 +98,8 @@ pub enum Effect {
     /// Give this widget keyboard focus.
     Focus(String),
     Dialog(MarkdownPage),
+    /// Ask a hook's question; answer it with [`Event::Confirm`].
+    Confirm(Question),
     Title(String),
     /// Draw the window in this theme.
     Theme(ThemeChoice),
@@ -103,6 +114,22 @@ pub struct Resolved {
     /// A source closure is running for it.
     pub pending: bool,
     pub error: Option<String>,
+}
+
+/// A hook's question and what its answer goes to.
+#[derive(Debug, Clone)]
+struct Asking {
+    closure: Closure,
+    /// The widget whose event ran the hook; empty for a key or a tick.
+    id: String,
+    question: Question,
+}
+
+/// The column a table's rows are sorted by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sort {
+    pub column: String,
+    pub descending: bool,
 }
 
 /// Highlighted and checked rows, as indexes into the widget's full rows.
@@ -157,6 +184,8 @@ pub struct Session {
     selection: HashMap<String, Selection>,
     /// Selected page per tab bar, keyed by the bar's first tab id.
     pages: HashMap<String, usize>,
+    /// The column each sorted table is sorted by.
+    sorts: HashMap<String, Sort>,
     /// Bumped when what a widget shows changes, so the view knows to
     /// reload rows into its GPUI state.
     revisions: HashMap<String, u64>,
@@ -171,6 +200,11 @@ pub struct Session {
     pub notices: Vec<Notice>,
     /// Dialogs opened so far, for `gui debug`.
     pub dialogs: Vec<MarkdownPage>,
+    /// The question a hook asked that awaits OK or Cancel.
+    asking: Option<Asking>,
+    /// Widgets whose source closure was running when streamed rows
+    /// arrived: it runs again once it returns, rather than once per batch.
+    behind: HashSet<String>,
     /// The page a hook docked on the right, while it is open, and a count
     /// that tells the window it changed.
     panel: Option<MarkdownPage>,
@@ -216,6 +250,7 @@ impl Session {
             resolved: HashMap::new(),
             selection: HashMap::new(),
             pages: HashMap::new(),
+            sorts: HashMap::new(),
             revisions: HashMap::new(),
             value_revisions: HashMap::new(),
             generations: HashMap::new(),
@@ -224,6 +259,8 @@ impl Session {
             finish: None,
             notices: Vec::new(),
             dialogs: Vec::new(),
+            asking: None,
+            behind: HashSet::new(),
             panel,
             panel_revision: 0,
             vars: Record::new(),
@@ -348,7 +385,13 @@ impl Session {
         }
     }
 
-    /// Indexes of the rows a search lets through, in order.
+    /// The column table `id` is sorted by; `None` while its rows are in
+    /// data order.
+    pub fn sort(&self, id: &str) -> Option<&Sort> {
+        self.sorts.get(id)
+    }
+
+    /// Indexes of the rows a search lets through, in the order they show.
     pub fn visible(&self, id: &str) -> Vec<usize> {
         self.visible_of(id, &self.rows(id))
     }
@@ -358,10 +401,13 @@ impl Session {
     ///
     /// # Returns
     ///
-    /// The indexes into `rows` of the rows the searches on `id` let through.
+    /// The indexes into `rows` of the rows the searches on `id` let through,
+    /// sorted by its sort column when it has one. Equal values keep their
+    /// order.
     pub fn visible_of(&self, id: &str, rows: &[Value]) -> Vec<usize> {
         let searches = self.searches_for(id);
-        rows.iter()
+        let shown: Vec<usize> = rows
+            .iter()
             .enumerate()
             .filter(|(_, row)| {
                 searches
@@ -369,13 +415,35 @@ impl Session {
                     .all(|(query, opts)| self.row_matches(row, query, opts))
             })
             .map(|(i, _)| i)
-            .collect()
+            .collect();
+        let Some(sort) = self.sorts.get(id) else {
+            return shown;
+        };
+        // Each key once, not once per comparison: a colored string strips
+        // its escapes, so it sorts by the text it shows.
+        let mut keyed: Vec<(usize, Option<Cow<'_, Value>>)> = shown
+            .into_iter()
+            .map(|i| {
+                let cell = rows.get(i).and_then(|row| text::cell(row, &sort.column));
+                (i, cell.map(sort_key))
+            })
+            .collect();
+        // `sort_by` is stable, so equal values keep their order.
+        keyed.sort_by(|(_, a), (_, b)| {
+            let order = a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal);
+            if sort.descending {
+                order.reverse()
+            } else {
+                order
+            }
+        });
+        keyed.into_iter().map(|(i, _)| i).collect()
     }
 
-    /// The columns of what `id` shows that pipeline metadata marks as
-    /// paths. Only rows straight from a pipeline have metadata: rows from a
-    /// `--from` widget, a source closure, `--data`, `--items` or a hook have
-    /// none.
+    /// The columns of what `id` shows that hold paths: a table's `--paths`,
+    /// else the ones pipeline metadata marks. Only rows straight from a
+    /// pipeline have metadata: rows from a `--from` widget, a source
+    /// closure, `--data`, `--items` or a hook have none.
     ///
     /// # Returns
     ///
@@ -384,6 +452,12 @@ impl Session {
         let Some(w) = self.widget(id) else {
             return &[];
         };
+        if let Kind::Table(TableOptions {
+            paths: Some(paths), ..
+        }) = &w.kind
+        {
+            return paths;
+        }
         let given_items = matches!(
             &w.kind,
             Kind::Select(opts) | Kind::Radio(opts) | Kind::List(opts) if opts.items.is_some()
@@ -433,8 +507,26 @@ impl Session {
         text::preview_file(&self.input_for(w), &self.cwd)
     }
 
-    /// The nodes of a tree widget.
-    pub fn tree(&self, id: &str) -> Vec<TreeNode> {
+    /// The nodes of a tree widget that its searches let through, and the
+    /// folders to open so the matches show.
+    pub fn tree(&self, id: &str) -> tree::Filtered {
+        let nodes = self.all_tree_nodes(id);
+        let searches = self.searches_for(id);
+        if searches.is_empty() {
+            return tree::Filtered {
+                nodes,
+                open: Vec::new(),
+            };
+        }
+        tree::filter(nodes, &|node: &TreeNode| {
+            searches
+                .iter()
+                .all(|(query, opts)| self.node_matches(node, query, opts))
+        })
+    }
+
+    /// Every node of a tree widget, searches aside.
+    fn all_tree_nodes(&self, id: &str) -> Vec<TreeNode> {
         let Some(w) = self.widget(id) else {
             return Vec::new();
         };
@@ -622,6 +714,7 @@ impl Session {
                 self.hook_effect(hook, &id, "click", Value::nothing(Span::unknown()))
             }
             Event::Change(id, value) => {
+                let value = self.picked(&id, value);
                 self.values.insert(id.clone(), value.clone());
                 let mut effects = self.resolve_dependents(&id);
                 if let Some(Kind::Search(_)) = self.widget(&id).map(|w| &w.kind) {
@@ -681,6 +774,14 @@ impl Session {
                 self.pages.insert(bar, page);
                 Vec::new()
             }
+            Event::Sort(id, sort) => {
+                match sort {
+                    Some(sort) => self.sorts.insert(id.clone(), sort),
+                    None => self.sorts.remove(&id),
+                };
+                *self.revisions.entry(id).or_insert(0) += 1;
+                Vec::new()
+            }
             Event::Focus(id) => {
                 self.focused = Some(id);
                 Vec::new()
@@ -713,7 +814,45 @@ impl Session {
                 self.finish = Some(Finish::Quit);
                 vec![Effect::Close]
             }
+            Event::Confirm(answer) => self.answer(answer),
         }
+    }
+
+    /// What a number, date or color widget holds when given `value`; any
+    /// other widget's value as it is. A date or color it can't read is
+    /// `null`.
+    fn picked(&self, id: &str, value: Value) -> Value {
+        let nothing = || Value::nothing(Span::unknown());
+        match self.widget(id).map(|w| &w.kind) {
+            Some(Kind::Number(opts)) => pickers::number(&value, opts),
+            Some(Kind::Date(_)) => pickers::date(&value).unwrap_or_else(nothing),
+            Some(Kind::Color(_)) => pickers::color(&value).unwrap_or_else(nothing),
+            _ => value,
+        }
+    }
+
+    /// The question a hook asked that awaits OK or Cancel.
+    pub fn question(&self) -> Option<&Question> {
+        self.asking.as_ref().map(|a| &a.question)
+    }
+
+    /// Run the hook that asked the open question again, with the answer.
+    fn answer(&mut self, answer: bool) -> Vec<Effect> {
+        let Some(Asking {
+            closure,
+            id,
+            question,
+        }) = self.asking.take()
+        else {
+            return Vec::new();
+        };
+        let span = Span::unknown();
+        let mut event = hooks::event_record(&id, "confirm", Value::bool(answer, span), span);
+        if let Value::Record { val, .. } = &mut event {
+            val.to_mut()
+                .push("message", Value::string(question.message, span));
+        }
+        vec![Effect::Hook { closure, event }]
     }
 
     /// A value that is still changing (a slider being dragged): update it and
@@ -727,17 +866,34 @@ impl Session {
     }
 
     /// A hook finished. `Err` is the hook's error message.
-    pub fn hook_done(&mut self, result: Result<Value, String>) -> Vec<Effect> {
-        self.apply_outcome(hooks::outcome(result))
+    pub fn hook_done(
+        &mut self,
+        closure: &Closure,
+        event: &Value,
+        result: Result<Value, String>,
+    ) -> Vec<Effect> {
+        self.apply_outcome(closure, event, hooks::outcome(result))
     }
 
     /// Carry out what a finished hook's result means, for a driver that
     /// looked at the [`Outcome`] first (the window logs it).
     ///
+    /// # Arguments
+    ///
+    /// * `closure` - the hook, which a question's answer runs again
+    /// * `event` - the event it ran for, whose widget a question's answer
+    ///   names
+    /// * `outcome` - what its result means
+    ///
     /// # Returns
     ///
     /// The effects the outcome leads to; none once the window has closed.
-    pub fn apply_outcome(&mut self, outcome: Outcome) -> Vec<Effect> {
+    pub fn apply_outcome(
+        &mut self,
+        closure: &Closure,
+        event: &Value,
+        outcome: Outcome,
+    ) -> Vec<Effect> {
         if self.finish.is_some() {
             return Vec::new();
         }
@@ -753,6 +909,15 @@ impl Session {
                 vec![Effect::Close]
             }
             Outcome::Update(update) => self.apply_update(*update),
+            Outcome::Confirm(question) => {
+                let id = hooks::event_of(event).map_or("", |(id, _)| id).to_string();
+                self.asking = Some(Asking {
+                    closure: closure.clone(),
+                    id,
+                    question: question.clone(),
+                });
+                vec![Effect::Confirm(question)]
+            }
             Outcome::Error(message) => {
                 let notice = Notice {
                     message,
@@ -762,6 +927,71 @@ impl Session {
                 vec![Effect::Notify(notice)]
             }
         }
+    }
+
+    /// Rows that arrived from a stream piped into the GUI: added to the
+    /// shared data when `owners` is empty, else to the data of each widget
+    /// in `owners` (a stream piped into a child). The newest [`MAX_ROWS`]
+    /// stay, and highlights and ticks move with their rows as the oldest go.
+    ///
+    /// # Returns
+    ///
+    /// The effects of redrawing the widgets that show those rows.
+    pub fn append_rows(&mut self, owners: &[String], rows: Vec<Value>) -> Vec<Effect> {
+        let mut dropped = 0;
+        let targets: Vec<String> = if owners.is_empty() {
+            dropped = push_rows(&mut self.data, rows);
+            self.app
+                .iter()
+                .into_iter()
+                .filter(|w| self.follows_shared_data(w))
+                .map(|w| w.id.clone())
+                .collect()
+        } else {
+            for id in owners {
+                if let Some(w) = self.widget_mut(id) {
+                    let data = w
+                        .data
+                        .get_or_insert_with(|| Value::list(Vec::new(), Span::unknown()));
+                    dropped = push_rows(data, rows.clone());
+                }
+            }
+            // The owners, and what inside them shows their data.
+            self.app
+                .iter()
+                .into_iter()
+                .filter(|w| {
+                    owners.contains(&w.id)
+                        || (w.data.is_none()
+                            && w.from.is_none()
+                            && self.ancestors_of(&w.id).iter().any(|a| owners.contains(a)))
+                })
+                .map(|w| w.id.clone())
+                .collect()
+        };
+        if dropped > 0 {
+            for id in &targets {
+                if let Some(sel) = self.selection.get_mut(id) {
+                    sel.highlight = sel.highlight.and_then(|i| i.checked_sub(dropped));
+                    sel.checked = sel
+                        .checked
+                        .iter()
+                        .filter_map(|i| i.checked_sub(dropped))
+                        .collect();
+                }
+            }
+        }
+        let mut effects = Vec::new();
+        for id in targets {
+            let running = self.widget(&id).is_some_and(|w| w.source.is_some())
+                && self.resolved.get(&id).is_some_and(|r| r.pending);
+            if running {
+                self.behind.insert(id);
+            } else {
+                effects.extend(self.resolve(&id));
+            }
+        }
+        effects
     }
 
     /// A source closure finished. Stale results (an older generation) are dropped.
@@ -774,6 +1004,7 @@ impl Session {
         if self.generations.get(id).copied() != Some(generation) {
             return Vec::new();
         }
+        let rerun = self.behind.remove(id);
         let resolved = match result {
             Ok(value) => Resolved {
                 value,
@@ -786,7 +1017,11 @@ impl Session {
                 error: Some(err),
             },
         };
-        self.set_resolved(id, resolved)
+        let mut effects = self.set_resolved(id, resolved);
+        if rerun {
+            effects.extend(self.resolve(id));
+        }
+        effects
     }
 
     // ---------------------------------------------------------------
@@ -819,6 +1054,11 @@ impl Session {
                 .get(id)
                 .cloned()
                 .unwrap_or_else(|| Value::string("", Span::unknown())),
+            Kind::Number(_) => self
+                .values
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| Value::nothing(Span::unknown())),
             _ => self.selection_of(&w),
         };
         if w.hooks.on_submit.is_some() {
@@ -828,6 +1068,7 @@ impl Session {
         // the window, as in `tui`.
         let submits = match &w.kind {
             Kind::TextBox(opts) => opts.rows.is_none(),
+            Kind::Number(_) => true,
             Kind::Table(_) | Kind::Tree(_) | Kind::List(_) => true,
             _ => false,
         };
@@ -879,7 +1120,8 @@ impl Session {
         for (id, value) in update.values {
             effects.extend(self.set_value(&id, value));
         }
-        for (id, row) in update.select {
+        for (id, pick) in update.select {
+            let row = self.pick_row(&id, pick);
             effects.extend(self.select(&id, row));
         }
         for (id, line) in update.scroll {
@@ -892,6 +1134,8 @@ impl Session {
             self.vars.insert(name, value);
         }
         if let Some(dialog) = update.dialog {
+            // It takes the place of an open question, which goes unanswered.
+            self.asking = None;
             self.dialogs.push(dialog.clone());
             effects.push(Effect::Dialog(dialog));
         }
@@ -946,6 +1190,20 @@ impl Session {
             Kind::Progress { .. } => {
                 let n = value.as_float().unwrap_or(0.0);
                 self.values.insert(id.into(), Value::float(n, span));
+            }
+            Kind::Number(_) | Kind::Date(_) | Kind::Color(_) => {
+                let read = match &w.kind {
+                    Kind::Date(_) => pickers::date(&value).ok_or(pickers::DATE_HELP),
+                    Kind::Color(_) => pickers::color(&value).ok_or(pickers::COLOR_HELP),
+                    _ => Ok(self.picked(id, value)),
+                };
+                match read {
+                    Ok(picked) => {
+                        self.values.insert(id.into(), picked);
+                        effects.extend(self.resolve_dependents(id));
+                    }
+                    Err(help) => return self.warn(format!("update: {id}: {help}")),
+                }
             }
             Kind::Label(_) | Kind::Markdown { .. } | Kind::Button { .. } | Kind::Image { .. } => {
                 let text = value.coerce_string().unwrap_or_default();
@@ -1017,6 +1275,18 @@ impl Session {
         let effects = self.set_highlight(id, row);
         *self.value_revisions.entry(id.into()).or_insert(0) += 1;
         effects
+    }
+
+    /// The index in the data of the row a hook's `select` picks.
+    fn pick_row(&self, id: &str, pick: RowPick) -> Option<usize> {
+        match pick {
+            RowPick::Index(row) => Some(row),
+            RowPick::Position(at) => {
+                let shown = self.visible(id);
+                shown.get(at.min(shown.len().saturating_sub(1))).copied()
+            }
+            RowPick::Clear => None,
+        }
     }
 
     /// Highlight `row` of a selectable widget, or nothing when it's past the
@@ -1149,7 +1419,7 @@ impl Session {
         match &w.kind {
             Kind::Tree(_) => {
                 let path = self.selection(id).path;
-                self.tree(id)
+                self.all_tree_nodes(id)
                     .iter()
                     .find_map(|n| n.find(path.as_deref().unwrap_or("")))
                     .map(|n| n.value.clone())
@@ -1244,7 +1514,15 @@ impl Session {
         }
     }
 
-    fn set_resolved(&mut self, id: &str, resolved: Resolved) -> Vec<Effect> {
+    fn set_resolved(&mut self, id: &str, mut resolved: Resolved) -> Vec<Effect> {
+        // `open README.md` gives `from md` rows; they show as the Markdown
+        // they came from.
+        if let Some(Kind::Markdown { .. }) = self.widget(id).map(|w| &w.kind)
+            && let Value::List { vals, .. } = &resolved.value
+            && markdown::is_rows(&resolved.value)
+        {
+            resolved.value = Value::string(markdown::rebuild(vals), Span::unknown());
+        }
         let progress = matches!(
             self.widget(id).map(|w| &w.kind),
             Some(Kind::Progress { .. })
@@ -1273,7 +1551,7 @@ impl Session {
         };
         if !w.kind.is_selectable() || matches!(w.kind, Kind::Tree(_)) {
             if let Kind::Tree(_) = w.kind {
-                let first = self.tree(id).first().map(|n| n.path.clone());
+                let first = self.tree(id).nodes.first().map(|n| n.path.clone());
                 let sel = self.selection.entry(id.into()).or_default();
                 if sel.path.is_none() {
                     sel.path = first;
@@ -1361,21 +1639,36 @@ impl Session {
             (Value::Record { val, .. }, Some(cols)) => cols
                 .iter()
                 .filter_map(|c| val.get(c))
-                .map(|v| text::cell_text(v, &self.config))
+                .map(|v| ansi::strip(text::cell_text(v, &self.config)))
                 .collect::<Vec<_>>()
                 .join(" "),
             (Value::Record { val, .. }, None) => val
                 .values()
-                .map(|v| text::cell_text(v, &self.config))
+                .map(|v| ansi::strip(text::cell_text(v, &self.config)))
                 .collect::<Vec<_>>()
                 .join(" "),
-            (other, _) => text::cell_text(other, &self.config),
+            (other, _) => ansi::strip(text::cell_text(other, &self.config)),
         };
         if opts.case_sensitive {
             haystack.contains(query)
         } else {
             haystack.to_lowercase().contains(&query.to_lowercase())
         }
+    }
+
+    /// Whether a search matches a tree node: the columns it names of a
+    /// record node, else the node's label as it is drawn.
+    fn node_matches(
+        &self,
+        node: &TreeNode,
+        query: &str,
+        opts: &super::widget::SearchOptions,
+    ) -> bool {
+        if opts.columns.is_some() && matches!(node.value, Value::Record { .. }) {
+            return self.row_matches(&node.value, query, opts);
+        }
+        let label = Value::string(node.label.clone(), Span::unknown());
+        self.row_matches(&label, query, opts)
     }
 
     /// A search changed: its targets redraw, and a table or list whose
@@ -1428,6 +1721,9 @@ impl Session {
             | Kind::Checkbox { .. }
             | Kind::Switch { .. }
             | Kind::Slider(_)
+            | Kind::Number(_)
+            | Kind::Date(_)
+            | Kind::Color(_)
             | Kind::Select(_)
             | Kind::Radio(_)
             | Kind::Image { .. } => self.values.get(&w.id).cloned(),
@@ -1458,7 +1754,8 @@ impl Session {
         }
     }
 
-    /// `{index, row, checked?}` for a table or list.
+    /// `{index, row, position, shown, checked?}` for a table or list:
+    /// `position` is the highlighted row's place among the `shown` rows.
     fn list_value(&self, w: &Widget) -> Value {
         let span = Span::unknown();
         let rows = self.rows(&w.id);
@@ -1476,6 +1773,15 @@ impl Session {
                 .and_then(|i| rows.get(i).cloned())
                 .unwrap_or_else(|| Value::nothing(span)),
         );
+        let shown = self.visible_of(&w.id, &rows);
+        rec.push(
+            "position",
+            sel.highlight
+                .and_then(|i| shown.iter().position(|s| *s == i))
+                .map(|p| Value::int(p as i64, span))
+                .unwrap_or_else(|| Value::nothing(span)),
+        );
+        rec.push("shown", Value::int(shown.len() as i64, span));
         let multi = match &w.kind {
             Kind::Table(o) => o.multi,
             Kind::List(o) => o.multi,
@@ -1621,8 +1927,49 @@ fn initial_value(kind: &Kind) -> Option<Value> {
             Some(Value::bool(*checked, span))
         }
         Kind::Slider(o) => Some(slider_value(o.value, o.ints)),
+        Kind::Number(o) => Some(
+            o.value
+                .map_or_else(|| Value::nothing(span), |n| slider_value(n, o.ints)),
+        ),
+        Kind::Date(o) => Some(o.value.clone().unwrap_or_else(|| Value::nothing(span))),
+        Kind::Color(o) => Some(
+            o.value
+                .clone()
+                .map_or_else(|| Value::nothing(span), |c| Value::string(c, span)),
+        ),
         Kind::Progress { value, .. } => value.map(|v| Value::float(v, span)),
         _ => None,
+    }
+}
+
+/// What a sorted column compares: the value, or a string's visible text
+/// when it holds ANSI escapes.
+fn sort_key(value: &Value) -> Cow<'_, Value> {
+    match value {
+        Value::String { val, .. } if val.contains('\x1b') => {
+            Cow::Owned(Value::string(ansi::strip(val.clone()), value.span()))
+        }
+        other => Cow::Borrowed(other),
+    }
+}
+
+/// Add `rows` to the list `data`, which becomes a list if it isn't one,
+/// keeping its newest [`MAX_ROWS`].
+///
+/// # Returns
+///
+/// How many of the oldest rows went.
+fn push_rows(data: &mut Value, rows: Vec<Value>) -> usize {
+    if !matches!(data, Value::List { .. }) {
+        *data = Value::list(Vec::new(), Span::unknown());
+    }
+    match data {
+        Value::List { vals, .. } => {
+            let vals = vals.to_mut();
+            vals.extend(rows);
+            super::app::trim_front(vals, MAX_ROWS)
+        }
+        _ => 0,
     }
 }
 
@@ -1635,14 +1982,25 @@ pub fn slider_value(n: f64, ints: bool) -> Value {
 }
 
 /// Lowercase, `+` and `-` both accepted, modifiers sorted, aliases folded:
-/// `Ctrl+S`, `ctrl-s` and `control-s` are the same chord.
+/// `Ctrl+S`, `ctrl-s` and `control-s` are the same chord. The key itself may
+/// be a separator: `cmd--` and `ctrl++` name the minus and plus keys.
 pub fn normalize_chord(chord: &str) -> String {
     let lower = chord.trim().to_ascii_lowercase();
-    let parts: Vec<&str> = if lower.len() > 1 {
-        lower.split(['+', '-']).filter(|p| !p.is_empty()).collect()
-    } else {
-        vec![lower.as_str()]
+    let is_separator = |c: char| c == '+' || c == '-';
+    // A separator right after another one (or alone) is the key, not a
+    // separator: `cmd--` is Cmd and minus.
+    let (rest, separator_key) = match lower.as_bytes() {
+        [.., a, b] if is_separator(char::from(*a)) && is_separator(char::from(*b)) => {
+            (&lower[..lower.len() - 2], Some(&lower[lower.len() - 1..]))
+        }
+        _ => (lower.as_str(), None),
     };
+    let mut parts: Vec<&str> = if rest.len() > 1 || separator_key.is_some() {
+        rest.split(is_separator).filter(|p| !p.is_empty()).collect()
+    } else {
+        vec![rest]
+    };
+    parts.extend(separator_key);
     let Some((key, mods)) = parts.split_last() else {
         return lower;
     };
@@ -1676,9 +2034,10 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
-    use nu_protocol::{Config, Record, Value};
+    use nu_protocol::engine::Closure;
+    use nu_protocol::{BlockId, Config, Record, Span, Value};
 
-    use super::{Event, Session, normalize_chord};
+    use super::{Event, MAX_ROWS, Session, hooks, normalize_chord};
     use crate::model::theme::ThemeChoice;
     use crate::model::widget::{ChoiceOptions, Kind, TableOptions};
     use crate::model::{GuiApp, Widget};
@@ -1699,6 +2058,133 @@ mod tests {
         session
     }
 
+    fn hook() -> Closure {
+        Closure {
+            block_id: BlockId::new(7),
+            captures: Vec::new(),
+        }
+    }
+
+    /// A hook fired by a click on `t` finished with `result`.
+    fn hook_done(s: &mut Session, result: Result<Value, String>) -> Vec<super::Effect> {
+        let event = hooks::event_record("t", "click", Value::test_nothing(), Span::test_data());
+        s.hook_done(&hook(), &event, result)
+    }
+
+    #[test]
+    fn a_question_reruns_its_hook_with_the_answer() {
+        let mut s = table_session();
+        let mut ask = Record::new();
+        ask.push("action", Value::test_string("confirm"));
+        ask.push("message", Value::test_string("Delete it?"));
+        let effects = hook_done(&mut s, Ok(Value::test_record(ask)));
+        assert!(matches!(effects.as_slice(), [super::Effect::Confirm(_)]));
+        assert_eq!(s.question().map(|q| q.message.as_str()), Some("Delete it?"));
+
+        let effects = s.handle(Event::Confirm(false));
+        let [super::Effect::Hook { closure, event }] = effects.as_slice() else {
+            panic!("expected the hook to run again, got {effects:?}");
+        };
+        assert_eq!(closure.block_id, hook().block_id);
+        let event = event.as_record().expect("an event record");
+        assert_eq!(event.get("id"), Some(&Value::test_string("t")));
+        assert_eq!(event.get("kind"), Some(&Value::test_string("confirm")));
+        assert_eq!(event.get("value"), Some(&Value::test_bool(false)));
+        assert_eq!(
+            event.get("message"),
+            Some(&Value::test_string("Delete it?"))
+        );
+        assert!(s.question().is_none(), "answered once");
+        assert!(s.handle(Event::Confirm(true)).is_empty());
+    }
+
+    fn ints(range: std::ops::Range<i64>) -> Vec<Value> {
+        range.map(Value::test_int).collect()
+    }
+
+    #[test]
+    fn streamed_rows_fill_the_shared_data_or_their_own_widget() {
+        let table = |id: &str| Widget::new(id.into(), false, Kind::Table(TableOptions::default()));
+        let mut app = GuiApp::new();
+        app.push(table("shared"));
+        let mut own = table("own");
+        own.set_data(Value::test_list(Vec::new()), Vec::new());
+        app.push(own);
+        app.data = Value::test_list(Vec::new());
+        let mut s = Session::new(app, PathBuf::from("."), Arc::new(Config::default()), None);
+        let _ = s.start();
+
+        let _ = s.append_rows(&[], ints(0..2));
+        let _ = s.append_rows(&[], ints(2..3));
+        assert_eq!(s.rows("shared"), ints(0..3));
+        assert!(s.rows("own").is_empty());
+
+        let _ = s.append_rows(&["own".into()], ints(5..7));
+        assert_eq!(s.rows("own"), ints(5..7));
+        assert_eq!(s.rows("shared"), ints(0..3));
+    }
+
+    #[test]
+    fn streamed_rows_add_to_a_hook_list_and_replace_anything_else() {
+        let mut s = table_session();
+        let _ = hook_done(&mut s, Ok(Value::test_list(ints(9..10))));
+        let _ = s.append_rows(&[], ints(0..1));
+        assert_eq!(s.rows("t"), vec![Value::test_int(9), Value::test_int(0)]);
+
+        let _ = hook_done(&mut s, Ok(Value::test_string("text")));
+        let _ = s.append_rows(&[], ints(1..2));
+        assert_eq!(s.rows("t"), ints(1..2));
+    }
+
+    #[test]
+    fn a_source_closure_runs_once_more_after_rows_arrive_while_it_runs() {
+        let mut table = Widget::new("t".into(), false, Kind::Table(TableOptions::default()));
+        table.source = Some(hook());
+        let mut app = GuiApp::new();
+        app.push(table);
+        app.data = Value::test_list(Vec::new());
+        let mut s = Session::new(app, PathBuf::from("."), Arc::new(Config::default()), None);
+        let start = s.start();
+        let [super::Effect::Source { generation, .. }] = start.as_slice() else {
+            panic!("expected the source to run, got {start:?}");
+        };
+
+        assert!(s.append_rows(&[], ints(0..2)).is_empty(), "it is running");
+        assert!(s.append_rows(&[], ints(2..4)).is_empty(), "still running");
+        let effects = s.source_done("t", *generation, Ok(Value::test_list(ints(0..1))));
+        let reruns: Vec<_> = effects
+            .iter()
+            .filter_map(|e| match e {
+                super::Effect::Source { input, .. } => Some(input.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            reruns,
+            vec![Value::test_list(ints(0..4))],
+            "once, on every row"
+        );
+        assert_eq!(s.rows("t"), ints(0..1), "its last result shows meanwhile");
+    }
+
+    #[test]
+    fn past_the_cap_the_oldest_rows_go_and_the_highlight_keeps_its_row() {
+        let mut s = table_session();
+        let _ = s.append_rows(&[], ints(0..MAX_ROWS as i64));
+        let _ = s.handle(Event::Highlight("t".into(), Some(20_000)));
+        let _ = s.handle(Event::Check("t".into(), 100, true));
+        let marked = s.rows("t")[20_000].clone();
+
+        let batch = (MAX_ROWS / 8) as i64;
+        let _ = s.append_rows(&[], ints(0..batch));
+        let rows = s.rows("t");
+        // Two rows to start, then the cap and a batch more, less a batch.
+        assert_eq!(rows.len(), MAX_ROWS + 2);
+        let highlight = s.selection("t").highlight.expect("still highlighted");
+        assert_eq!(rows[highlight], marked);
+        assert!(s.selection("t").checked.is_empty(), "the ticked row went");
+    }
+
     #[test]
     fn a_hook_can_change_the_theme() {
         let mut s = table_session();
@@ -1706,7 +2192,7 @@ mod tests {
         let mut update = Record::new();
         update.push("action", Value::test_string("update"));
         update.push("theme", Value::test_string("dark"));
-        let effects = s.hook_done(Ok(Value::test_record(update)));
+        let effects = hook_done(&mut s, Ok(Value::test_record(update)));
         assert!(matches!(
             effects.as_slice(),
             [super::Effect::Theme(ThemeChoice::Dark)]
@@ -1752,9 +2238,9 @@ mod tests {
         let mut update = Record::new();
         update.push("action", Value::test_string("update"));
         update.push("values", Value::test_record(values));
-        let _ = s.hook_done(Ok(Value::test_record(update)));
+        let _ = hook_done(&mut s, Ok(Value::test_record(update)));
         assert!(s.path_columns("piped").is_empty(), "a hook's rows");
-        let _ = s.hook_done(Ok(Value::test_list(vec![])));
+        let _ = hook_done(&mut s, Ok(Value::test_list(vec![])));
         assert!(s.path_columns("shared").is_empty(), "a hook's shared data");
     }
 
@@ -1781,5 +2267,10 @@ mod tests {
         assert_eq!(normalize_chord("Command-Option-k"), "alt-cmd-k");
         assert_eq!(normalize_chord("esc"), "escape");
         assert_eq!(normalize_chord("f5"), "f5");
+        assert_eq!(normalize_chord("-"), "-");
+        assert_eq!(normalize_chord("cmd--"), "cmd--");
+        assert_eq!(normalize_chord("Ctrl+-"), "ctrl--");
+        assert_eq!(normalize_chord("shift-ctrl-+"), "ctrl-shift-+");
+        assert_eq!(normalize_chord("ctrl++"), "ctrl-+");
     }
 }

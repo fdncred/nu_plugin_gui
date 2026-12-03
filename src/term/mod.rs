@@ -46,12 +46,17 @@ pub struct Caps {
     /// It read a kitty image from a temporary file, so it runs on this
     /// machine and frames can skip PNG and base64.
     pub temp_files: bool,
+    /// It edited part of a kitty image's frame (`a=f`), so a frame can send
+    /// only the pixels that changed.
+    pub frame_edits: bool,
     /// One cell, width and height in the terminal's pixels.
     pub cell: Option<(u32, u32)>,
     /// Its background color, when it reports one.
     pub background: Option<[u8; 3]>,
     /// It reports the mouse in pixels (SGR-Pixels, mode 1016).
     pub pixel_mouse: bool,
+    /// It has the kitty keyboard protocol, which can carry Cmd chords.
+    pub kitty_keys: bool,
 }
 
 /// A terminal's size in cells, and one cell's pixels when it says.
@@ -65,7 +70,7 @@ pub struct WindowSize {
 /// How frames reach the terminal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Protocol {
-    Kitty { temp_files: bool },
+    Kitty { temp_files: bool, frame_edits: bool },
     Sixel { background: Option<[u8; 3]> },
 }
 
@@ -165,15 +170,23 @@ const ESCAPE_WAIT: Duration = Duration::from_millis(30);
 /// How often the reader checks the terminal's size.
 const RESIZE_POLL: Duration = Duration::from_millis(250);
 
-/// Kitty graphics query, cell size, background color, and whether the
-/// terminal knows SGR-Pixels mouse reports (DECRQM for mode 1016). The
-/// temporary file query, when there is one, and the device attributes,
-/// which every terminal answers, go after them.
-const QUERY: &[u8] =
-    b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[16t\x1b]11;?\x1b\\\x1b[?1016$p";
+/// Kitty graphics query. The frame edit probe and the temporary file query
+/// follow it, when they go out.
+const KITTY_QUERY: &[u8] = b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\";
+
+/// Cell size, background color, whether the terminal knows SGR-Pixels mouse
+/// reports (DECRQM for mode 1016), and its kitty keyboard protocol flags.
+const QUERY: &[u8] = b"\x1b[16t\x1b]11;?\x1b\\\x1b[?1016$p\x1b[?u";
 
 /// Device attributes, the last query.
 const DEVICE_ATTRIBUTES: &[u8] = b"\x1b[c";
+
+/// Everything `open` asks, in order: the kitty graphics queries (`kitty`,
+/// empty when they don't go out), the rest, and device attributes last,
+/// since every terminal answers that one.
+fn query(kitty: &[u8]) -> Vec<u8> {
+    [kitty, QUERY, DEVICE_ATTRIBUTES].concat()
+}
 
 /// Alternate screen, hidden cursor, a clear screen, mouse reporting of every
 /// motion (1003) in SGR form (1006), bracketed paste (2004) and focus reports
@@ -184,6 +197,13 @@ const ENTER: &str = "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[?1003h\x1b[?1006h\x1b[?2004
 /// a checkbox, so cell positions can miss small controls.
 const PIXEL_MOUSE: &str = "\x1b[?1016h";
 
+/// The kitty keyboard protocol's first flag pushed for the alternate screen:
+/// keys with Ctrl, Alt or Cmd held, and Escape, come as `CSI code ; mods u`.
+/// [`KEYS_OFF`] pops it before the screen goes back; each screen keeps its
+/// own flags.
+const KEYS_ON: &str = "\x1b[>1u";
+const KEYS_OFF: &str = "\x1b[<u";
+
 /// Everything [`ENTER`] turned on, off again, and the default pointer back.
 const LEAVE: &str = "\x1b]22;default\x1b\\\x1b[?1004l\x1b[?2004l\x1b[?1016l\x1b[?1006l\x1b[?1003l\x1b[?25h\x1b[?1049l";
 
@@ -192,12 +212,32 @@ const LEAVE: &str = "\x1b]22;default\x1b\\\x1b[?1004l\x1b[?2004l\x1b[?1016l\x1b[
 const SYNC_BEGIN: &str = "\x1b[?2026h";
 const SYNC_END: &str = "\x1b[?2026l";
 
+/// Clears the screen, so a frame at a new size leaves nothing of the old one.
+const CLEAR: &str = "\x1b[2J";
+
+/// The start of a frame: its synchronized update, a clear when the view
+/// changed size, and the cursor at the top left.
+///
+/// tmux 3.8 never shows a sixel image drawn in the same synchronized update
+/// as a clear, so a sixel frame clears before its update starts. A kitty
+/// frame clears inside it, so a live resize doesn't flash.
+fn frame_start(protocol: Protocol, resized: bool) -> String {
+    let (before, within) = match (protocol, resized) {
+        (_, false) => ("", ""),
+        (Protocol::Kitty { .. }, true) => ("", CLEAR),
+        (Protocol::Sixel { .. }, true) => (CLEAR, ""),
+    };
+    [before, SYNC_BEGIN, within, "\x1b[H"].concat()
+}
+
 /// The terminal, taken over for one `gui run --term`.
 pub struct Terminal {
     tty: Tty,
     protocol: Protocol,
     view: View,
     background: Option<[u8; 3]>,
+    /// The kitty keyboard protocol is on.
+    kitty_keys: bool,
     /// The kitty image id every frame replaces.
     image_id: u32,
     stop: Arc<AtomicBool>,
@@ -215,10 +255,17 @@ impl Terminal {
     /// changed then.
     pub fn open(engine: &EngineInterface, token: u64) -> Result<Terminal, String> {
         let mut tty = Tty::open(engine)?;
-        let mut query = QUERY.to_vec();
-        let probe_file = tty.temp_file_query(&mut query);
-        query.extend_from_slice(DEVICE_ATTRIBUTES);
-        tty.write(&query)?;
+        let mut kitty_query = Vec::new();
+        let probe_file = if tty.asks_kitty() {
+            kitty_query.extend_from_slice(KITTY_QUERY);
+            if let Some(probe) = kitty::frame_edit_probe() {
+                kitty_query.extend_from_slice(probe.as_bytes());
+            }
+            tty.temp_file_query(&mut kitty_query)
+        } else {
+            None
+        };
+        tty.write(&query(&kitty_query))?;
         let replies = read_replies(&mut tty)?;
         if let Some(path) = probe_file
             && path.exists()
@@ -243,6 +290,7 @@ impl Terminal {
         let protocol = if caps.kitty {
             Protocol::Kitty {
                 temp_files: caps.temp_files,
+                frame_edits: caps.frame_edits,
             }
         } else if caps.sixel {
             Protocol::Sixel {
@@ -257,12 +305,16 @@ impl Terminal {
         if caps.pixel_mouse {
             tty.write(PIXEL_MOUSE.as_bytes())?;
         }
+        if caps.kitty_keys {
+            tty.write(KEYS_ON.as_bytes())?;
+        }
         kitty::sweep_temp_files();
         Ok(Terminal {
             tty,
             protocol,
             view,
             background: caps.background,
+            kitty_keys: caps.kitty_keys,
             image_id: 0x6e75_0000 | (token & 0xffff) as u32,
             stop: Arc::new(AtomicBool::new(false)),
             threads: Vec::new(),
@@ -302,8 +354,9 @@ impl Terminal {
         let stop = self.stop.clone();
         let mut view = self.view;
         let protocol = self.protocol;
+        let kitty_keys = self.kitty_keys;
         self.threads.push(std::thread::spawn(move || {
-            let mut parser = input::Parser::default();
+            let mut parser = input::Parser::new(kitty_keys);
             let mut buf = Vec::new();
             let mut checked = Instant::now();
             while !stop.load(Ordering::Relaxed) {
@@ -355,6 +408,9 @@ impl Drop for Terminal {
         if matches!(self.protocol, Protocol::Kitty { .. }) {
             leave.push_str(&kitty::delete(self.image_id));
         }
+        if self.kitty_keys {
+            leave.push_str(KEYS_OFF);
+        }
         leave.push_str(LEAVE);
         let _ = self.tty.write(leave.as_bytes());
     }
@@ -376,7 +432,8 @@ fn read_replies(tty: &mut Tty) -> Result<Vec<u8>, String> {
 
 /// Write to the terminal until told to stop. Frames that queued up while
 /// one was being written are skipped for the newest; escape codes all go
-/// out, in order.
+/// out, in order. Where the terminal edits kitty images, a frame the size
+/// of the last one sends only the rectangle that changed, or nothing.
 fn write_output(
     out: &mut impl std::io::Write,
     protocol: Protocol,
@@ -385,6 +442,15 @@ fn write_output(
     stop: &AtomicBool,
 ) {
     let mut last_view = None;
+    // The last frame written, kept to compare with only when it can help.
+    let keep_frames = matches!(
+        protocol,
+        Protocol::Kitty {
+            frame_edits: true,
+            ..
+        }
+    );
+    let mut last_frame: Option<Frame> = None;
     loop {
         let first = match output.recv_timeout(Duration::from_millis(100)) {
             Ok(first) => first,
@@ -405,20 +471,34 @@ fn write_output(
             }
         }
         if let Some(frame) = frame {
-            let mut drawn = String::from(SYNC_BEGIN);
-            if last_view != Some(frame.view) {
-                // The terminal changed size: clear what the old size left.
-                drawn.push_str("\x1b[2J");
+            let change = last_frame
+                .as_ref()
+                .filter(|last| {
+                    (last.view, last.width, last.height) == (frame.view, frame.width, frame.height)
+                })
+                .map(|last| kitty::changed(&last.rgba, &frame.rgba, frame.width));
+            // `Some(None)` is a frame with the last one's pixels: nothing to draw.
+            if change != Some(None) {
+                let mut drawn = frame_start(protocol, last_view != Some(frame.view));
                 last_view = Some(frame.view);
-            }
-            drawn.push_str("\x1b[H");
-            let encoded = match protocol {
-                Protocol::Kitty { temp_files } => kitty::frame(&frame, id, temp_files, &mut drawn),
-                Protocol::Sixel { background } => sixel::frame(&frame, background, &mut drawn),
-            };
-            if encoded.is_ok() {
-                drawn.push_str(SYNC_END);
-                text.push_str(&drawn);
+                let encoded = match (protocol, change.flatten()) {
+                    (Protocol::Kitty { temp_files, .. }, Some(rect)) => {
+                        kitty::frame_edit(&frame, rect, id, temp_files, &mut drawn)
+                    }
+                    (Protocol::Kitty { temp_files, .. }, None) => {
+                        kitty::frame(&frame, id, temp_files, &mut drawn)
+                    }
+                    (Protocol::Sixel { background }, _) => {
+                        sixel::frame(&frame, background, &mut drawn)
+                    }
+                };
+                if encoded.is_ok() {
+                    drawn.push_str(SYNC_END);
+                    text.push_str(&drawn);
+                    if keep_frames {
+                        last_frame = Some(frame);
+                    }
+                }
             }
         }
         if text.is_empty() {
@@ -438,8 +518,9 @@ fn write_output(
 fn parse(replies: &[u8]) -> Caps {
     let text = String::from_utf8_lossy(replies);
     Caps {
-        kitty: text.contains("\x1b_Gi=31;OK"),
-        temp_files: text.contains("\x1b_Gi=33;OK"),
+        kitty: kitty::answered_ok(&text, 31),
+        temp_files: kitty::answered_ok(&text, 33),
+        frame_edits: kitty::edits_frames(&text),
         sixel: device_attributes(replies).is_some_and(|params| {
             params
                 .split(|byte| *byte == b';')
@@ -449,6 +530,7 @@ fn parse(replies: &[u8]) -> Caps {
         background: background(&text),
         // DECRPM: 1 or 2 means the mode exists (set or reset); 0 and 4 don't help.
         pixel_mouse: text.contains("\x1b[?1016;1$y") || text.contains("\x1b[?1016;2$y"),
+        kitty_keys: private_reply(replies, b'u').is_some(),
     }
 }
 
@@ -476,6 +558,11 @@ fn background(text: &str) -> Option<[u8; 3]> {
 
 /// The parameters of the primary device attributes, `CSI ? … c`.
 fn device_attributes(replies: &[u8]) -> Option<&[u8]> {
+    private_reply(replies, b'c')
+}
+
+/// The numeric parameters of the first `CSI ? … last` reply.
+fn private_reply(replies: &[u8], last: u8) -> Option<&[u8]> {
     replies.windows(3).enumerate().find_map(|(start, window)| {
         if window != b"\x1b[?" {
             return None;
@@ -484,7 +571,7 @@ fn device_attributes(replies: &[u8]) -> Option<&[u8]> {
         let end = params
             .iter()
             .position(|byte| !(byte.is_ascii_digit() || *byte == b';'))?;
-        (params[end] == b'c').then_some(&params[..end])
+        (params[end] == last).then_some(&params[..end])
     })
 }
 
@@ -510,6 +597,18 @@ mod tests {
     }
 
     #[test]
+    fn reads_kitty_keyboard_support() {
+        // Rex's answers, flags 0 before anything is pushed.
+        let caps = parse(b"\x1b[?0u\x1b[?62;22c");
+        assert!(caps.kitty_keys);
+        assert_eq!(
+            device_attributes(b"\x1b[?0u\x1b[?62;22c"),
+            Some(&b"62;22"[..])
+        );
+        assert!(!parse(b"\x1b[?62;22c").kitty_keys);
+    }
+
+    #[test]
     fn reads_pixel_mouse_support() {
         assert!(parse(b"\x1b[?1016;2$y\x1b[?62c").pixel_mouse);
         assert!(!parse(b"\x1b[?1016;0$y\x1b[?62c").pixel_mouse);
@@ -517,8 +616,34 @@ mod tests {
     }
 
     #[test]
+    fn without_kitty_the_query_holds_no_kitty_command() {
+        // tmux takes a kitty command for its window title, so none may go
+        // out when the kitty queries are left out.
+        let plain = query(&[]);
+        assert!(!plain.windows(3).any(|bytes| bytes == b"\x1b_G"));
+        assert!(plain.ends_with(DEVICE_ATTRIBUTES));
+        assert!(query(KITTY_QUERY).starts_with(KITTY_QUERY));
+    }
+
+    #[test]
+    fn sixel_clears_before_its_synchronized_update() {
+        let kitty = Protocol::Kitty {
+            temp_files: false,
+            frame_edits: false,
+        };
+        let sixel = Protocol::Sixel { background: None };
+        assert_eq!(frame_start(kitty, false), "\x1b[?2026h\x1b[H");
+        assert_eq!(frame_start(sixel, false), "\x1b[?2026h\x1b[H");
+        assert_eq!(frame_start(kitty, true), "\x1b[?2026h\x1b[2J\x1b[H");
+        assert_eq!(frame_start(sixel, true), "\x1b[2J\x1b[?2026h\x1b[H");
+    }
+
+    #[test]
     fn sixel_view_leaves_the_last_row() {
-        let kitty = Protocol::Kitty { temp_files: true };
+        let kitty = Protocol::Kitty {
+            temp_files: true,
+            frame_edits: false,
+        };
         let sixel = Protocol::Sixel { background: None };
         let rows = |p| View::new(80, 24, (8, 16), p, false).map(|v| v.rows);
         assert_eq!(rows(kitty), Some(24));
@@ -528,7 +653,10 @@ mod tests {
 
     #[test]
     fn tall_cells_mean_a_2x_display() {
-        let kitty = Protocol::Kitty { temp_files: true };
+        let kitty = Protocol::Kitty {
+            temp_files: true,
+            frame_edits: false,
+        };
         let small = View::new(100, 50, (8, 16), kitty, false).expect("view");
         assert_eq!((small.scale(), small.logical_size()), (1.0, (800.0, 800.0)));
         // Rex's cells on a Retina display.

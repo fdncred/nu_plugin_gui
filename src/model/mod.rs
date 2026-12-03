@@ -8,6 +8,7 @@
 //! - [`inspect`]: what the inspector shows about a widget, and the log of
 //!   what happened in a window.
 //! - [`theme`]: which theme a window draws in.
+//! - [`color`]: the colors `--color` takes.
 //! - [`saved`]: the settings picked in a window, kept for later ones.
 //! - [`paint`]: styled text, from ANSI escapes ([`ansi`]), syntax
 //!   highlighting ([`syntax`]), `LS_COLORS` ([`ls_colors`]) and
@@ -15,11 +16,14 @@
 
 pub mod ansi;
 pub mod app;
+pub mod color;
 pub mod drive;
 pub mod hooks;
 pub mod inspect;
 pub mod ls_colors;
+pub mod markdown;
 pub mod paint;
+pub mod pickers;
 pub mod saved;
 pub mod session;
 pub mod size;

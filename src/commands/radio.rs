@@ -48,7 +48,7 @@ impl PluginCommand for GuiRadio {
     fn run(
         &self,
         _plugin: &GuiPlugin,
-        _engine: &EngineInterface,
+        engine: &EngineInterface,
         call: &EvaluatedCall,
         input: PipelineData,
     ) -> Result<PipelineData, LabeledError> {
@@ -56,6 +56,6 @@ impl PluginCommand for GuiRadio {
         opts.horizontal = call.has_flag("horizontal")?;
         let mut build = Build::new(call, input, "radio", Kind::Radio(opts))?;
         build.widget.hooks.on_change = closure_flag(call, "on-change")?;
-        build.finish()
+        build.finish(engine)
     }
 }

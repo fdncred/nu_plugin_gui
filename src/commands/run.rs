@@ -10,12 +10,15 @@ use super::closure_arg;
 use crate::GuiPlugin;
 use crate::model::ls_colors::FileColors;
 use crate::model::saved::SavedSettings;
+use crate::model::session::normalize_chord;
 use crate::model::theme::ThemeChoice;
 use crate::model::type_colors::TypeColors;
 use crate::model::widget::TableOptions;
 use crate::model::{GuiApp, Kind, Session, Widget, gui_type};
 use crate::runtime::{self, WindowSettings};
+use crate::stream::Readers;
 use crate::term::Terminal;
+use crate::ui::theme_colors::ThemeColors;
 
 /// Default base font size in pixels.
 pub const DEFAULT_FONT_SIZE: f32 = 16.0;
@@ -43,8 +46,8 @@ The settings button at the right of the status bar, or Cmd-, (Ctrl-, on Linux an
 window's settings: the theme, the font size, the text and code fonts, whether --refresh runs, and the \
 button itself. What you pick there, all but the refresh switch, is saved in nu_plugin_gui.json in \
 Nushell's config directory, and later windows start with it. $env.config.plugins.gui sets what you \
-haven't picked: .theme (light, dark or system), .font_size, .font, .mono_font and .settings_button. \
-The flags override both for one window.
+haven't picked: .theme (light, dark or system), .font_size, .font, .mono_font, .settings_button, \
+.inspector_key and .colors (theme colors). The flags override both for one window.
 
 F12 docks an inspector at the right of the window that shows everything the window knows about the \
 widget under the pointer: its options, data, value, hooks and control, and the events it got. \
@@ -156,7 +159,7 @@ draw with, gets a window instead."
             return Err(LabeledError::new("--refresh needs a hook")
                 .with_label("add a closure: gui run --refresh 1sec {|state| ... }", span));
         }
-        let session = new_session(engine, call, input, refresh_hook)?;
+        let (session, readers) = new_session(engine, call, input, refresh_hook)?;
         // What the settings dialog saved wins over the config; flags win
         // over both.
         let xdg_config_home = engine
@@ -227,23 +230,25 @@ draw with, gets a window instead."
             refresh,
             settings_button: config.settings_button && !call.has_flag("no-settings-button")?,
             snapshot,
+            inspector_key: config.inspector_key,
+            colors: config.colors,
         };
-        let result = runtime::run_window(engine, session, settings, terminal, span)?;
+        let result = runtime::run_window(engine, session, readers, settings, terminal, span)?;
         Ok(PipelineData::value(result, None))
     }
 }
 
 /// Build the session `gui run` and `gui debug` drive: the piped `gui`
 /// value (plain data becomes one table), checked, with the shell's config
-/// and current directory.
+/// and current directory, and start reading the streams piped into it.
 pub fn new_session(
     engine: &EngineInterface,
     call: &EvaluatedCall,
     input: PipelineData,
     refresh: Option<nu_protocol::engine::Closure>,
-) -> Result<Session, LabeledError> {
+) -> Result<(Session, Readers), LabeledError> {
     let span = call.head;
-    let mut app = GuiApp::from_input(input, span)?;
+    let (mut app, direct) = GuiApp::from_input(input, false, span)?;
     if app.widgets.is_empty() {
         app.push(Widget::new(
             "table-0".into(),
@@ -257,15 +262,14 @@ pub fn new_session(
         .map(PathBuf::from)
         .or_else(|_| std::env::current_dir())
         .unwrap_or_else(|_| PathBuf::from("."));
-    // The config only shapes how values print (dates, file sizes), so the
-    // defaults are used. Asking the engine for its config is fatal to the
-    // plugin connection when the shell is a newer nushell than this plugin's
-    // crates: the config fails to decode and the engine interface hangs up.
-    let config = std::sync::Arc::new(nu_protocol::Config::default());
-    let mut session = Session::new(app, cwd.clone(), config, refresh);
-    // The colors come from `$env.config` read as a plain value, which decodes
-    // whatever version the shell is.
+    // `$env.config` is read as a plain value, which decodes whatever
+    // version the shell is. Asking the engine for its `Config` is fatal to
+    // the plugin connection when the shell is a newer nushell than this
+    // plugin's crates: it fails to decode and the engine interface hangs up.
     let shell_config = engine.get_env_var("config").ok().flatten();
+    let config = std::sync::Arc::new(shell_config.as_ref().map(formats).unwrap_or_default());
+    let readers = Readers::open(&app, direct);
+    let mut session = Session::new(app, cwd.clone(), config, refresh);
     let section = |name: &str| {
         shell_config
             .as_ref()
@@ -283,11 +287,40 @@ pub fn new_session(
         FileColors::new(ls_colors, cwd)
     });
     session.set_colors(file_colors, TypeColors::new(section("color_config")));
-    Ok(session)
+    Ok((session, readers))
+}
+
+/// The parts of the shell's `$env.config` that shape how values print:
+/// date formats and file size units. The rest stays at
+/// the defaults, so settings a newer nushell added can't get in the way.
+///
+/// # Arguments
+///
+/// * `shell_config` - `$env.config` as a plain value
+///
+/// # Returns
+///
+/// The default config with those settings taken from `shell_config`. A
+/// setting this plugin's crates can't read keeps its default.
+fn formats(shell_config: &Value) -> nu_protocol::Config {
+    let mut config = nu_protocol::Config::default();
+    let Ok(rec) = shell_config.as_record() else {
+        return config;
+    };
+    let picked: nu_protocol::Record = ["datetime_format", "filesize"]
+        .into_iter()
+        .filter_map(|key| Some((key.to_string(), rec.get(key)?.clone())))
+        .collect();
+    let defaults = config.clone();
+    // Settings with errors are skipped and the rest applied; the errors
+    // only say which were skipped.
+    let _ = config.update_from_value(&defaults, &Value::record(picked, shell_config.span()));
+    config
 }
 
 /// `$env.config.plugins.gui`: `{theme: light|dark|system, font_size: 16,
-/// font: name, mono_font: name, settings_button: true}`.
+/// font: name, mono_font: name, settings_button: true, inspector_key: f12,
+/// colors: {...}}`.
 #[derive(Debug, Clone, PartialEq)]
 struct PluginSettings {
     theme: ThemeChoice,
@@ -295,20 +328,43 @@ struct PluginSettings {
     font: Option<String>,
     mono_font: Option<String>,
     settings_button: bool,
+    inspector_key: String,
+    colors: ThemeColors,
 }
 
-impl PluginSettings {
-    fn read(engine: &EngineInterface) -> Result<Self, LabeledError> {
-        let mut out = Self {
+impl Default for PluginSettings {
+    fn default() -> Self {
+        Self {
             theme: ThemeChoice::System,
             font_size: DEFAULT_FONT_SIZE,
             font: None,
             mono_font: None,
             settings_button: true,
-        };
-        let Some(Value::Record { val, .. }) = engine.get_plugin_config()? else {
-            return Ok(out);
-        };
+            inspector_key: DEFAULT_INSPECTOR_KEY.into(),
+            colors: ThemeColors::default(),
+        }
+    }
+}
+
+/// The key that opens the inspector unless the config names another.
+const DEFAULT_INSPECTOR_KEY: &str = "f12";
+
+impl PluginSettings {
+    fn read(engine: &EngineInterface) -> Result<Self, LabeledError> {
+        match engine.get_plugin_config()? {
+            Some(Value::Record { val, .. }) => Self::from_record(&val),
+            _ => Ok(Self::default()),
+        }
+    }
+
+    /// The settings in `val`, the rest at their defaults.
+    ///
+    /// # Errors
+    ///
+    /// Names the first setting that can't be used, at its place in the
+    /// config.
+    fn from_record(val: &nu_protocol::Record) -> Result<Self, LabeledError> {
+        let mut out = Self::default();
         if let Some(v) = val.get("theme") {
             out.theme = v
                 .as_str()
@@ -341,6 +397,29 @@ impl PluginSettings {
             out.settings_button = v.as_bool().map_err(|_| {
                 LabeledError::new("Invalid $env.config.plugins.gui.settings_button")
                     .with_label("use true or false", v.span())
+            })?;
+        }
+        if let Some(v) = val.get("inspector_key") {
+            out.inspector_key = v
+                .as_str()
+                .ok()
+                .map(normalize_chord)
+                .filter(|key| crate::ui::parse_chord(key).is_some())
+                .ok_or_else(|| {
+                    LabeledError::new("Invalid $env.config.plugins.gui.inspector_key").with_label(
+                        "use a key as gui bind takes it, like f12 or ctrl-i",
+                        v.span(),
+                    )
+                })?;
+        }
+        if let Some(v) = val.get("colors") {
+            out.colors = ThemeColors::from_value(v).map_err(|err| {
+                LabeledError::new("Invalid $env.config.plugins.gui.colors")
+                    .with_label(err.to_string(), err.span())
+                    .with_help(
+                        "name colors as gpui-component's theme files do: background, \
+                         foreground, border, primary.background, table.active.background, ...",
+                    )
             })?;
         }
         Ok(out)
@@ -390,9 +469,59 @@ fn snapshot_path(
 
 #[cfg(test)]
 mod tests {
-    use super::PluginSettings;
+    use nu_protocol::{Record, Value};
+
+    use super::{PluginSettings, formats};
     use crate::model::saved::SavedSettings;
+    use crate::model::text;
     use crate::model::theme::ThemeChoice;
+
+    #[test]
+    fn values_print_in_the_shells_formats() {
+        let mut datetime = Record::new();
+        datetime.push("table", Value::test_string("%Y"));
+        let mut filesize = Record::new();
+        filesize.push("unit", Value::test_string("B"));
+        let mut shell = Record::new();
+        shell.push("datetime_format", Value::test_record(datetime));
+        shell.push("filesize", Value::test_record(filesize));
+        shell.push("a_setting_from_a_newer_nushell", Value::test_int(1));
+        let config = formats(&Value::test_record(shell));
+
+        let date = Value::test_date("2024-03-04T05:06:07Z".parse().expect("date"));
+        assert_eq!(text::cell_text(&date, &config), "2024");
+        let size = Value::test_filesize(2048);
+        assert_eq!(text::cell_text(&size, &config), "2,048 B");
+    }
+
+    #[test]
+    fn the_inspector_key_is_read_as_gui_bind_reads_keys() {
+        let mut config = Record::new();
+        config.push("inspector_key", Value::test_string("Ctrl+I"));
+        let settings = PluginSettings::from_record(&config).expect("a key");
+        assert_eq!(settings.inspector_key, "ctrl-i");
+        assert_eq!(PluginSettings::default().inspector_key, "f12");
+
+        let mut bad = Record::new();
+        bad.push("inspector_key", Value::test_string("j-k"));
+        assert!(PluginSettings::from_record(&bad).is_err());
+    }
+
+    #[test]
+    fn theme_colors_are_checked_when_read() {
+        let mut colors = Record::new();
+        colors.push("background", Value::test_string("#101010"));
+        let mut config = Record::new();
+        config.push("colors", Value::test_record(colors));
+        assert!(PluginSettings::from_record(&config).is_ok());
+
+        let mut wrong = Record::new();
+        wrong.push("backdrop", Value::test_string("#101010"));
+        let mut config = Record::new();
+        config.push("colors", Value::test_record(wrong));
+        let err = PluginSettings::from_record(&config).expect_err("unknown name");
+        assert!(err.to_string().contains("colors"), "{err}");
+    }
 
     #[test]
     fn saved_picks_win_over_the_config() {
@@ -401,7 +530,7 @@ mod tests {
             font_size: 14.0,
             font: Some("Config Sans".into()),
             mono_font: Some("Config Mono".into()),
-            settings_button: true,
+            ..PluginSettings::default()
         };
         let saved: SavedSettings = serde_json::from_str(
             r#"{"font_size": 20, "font": "Picked", "settings_button": false}"#,

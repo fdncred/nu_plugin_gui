@@ -20,8 +20,9 @@ impl PluginCommand for GuiImage {
     }
 
     fn extra_description(&self) -> &str {
-        "The path is the argument, else the --from value (a path, or a record's name or path column). \
-Relative paths are relative to the current directory. URLs are not loaded."
+        "The path is the --from value (a path, or a record's path or name column), --data or data \
+piped into its own subexpression, else the argument. Relative paths are relative to the current \
+directory. URLs are not loaded."
     }
 
     fn signature(&self) -> Signature {
@@ -51,13 +52,13 @@ Relative paths are relative to the current directory. URLs are not loaded."
     fn run(
         &self,
         _plugin: &GuiPlugin,
-        _engine: &EngineInterface,
+        engine: &EngineInterface,
         call: &EvaluatedCall,
         input: PipelineData,
     ) -> Result<PipelineData, LabeledError> {
         let (path, source) = text_and_source(call)?;
         let mut build = Build::new(call, input, "image", Kind::Image { path })?;
         build.widget.source = source;
-        build.finish()
+        build.finish(engine)
     }
 }

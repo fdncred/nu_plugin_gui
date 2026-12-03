@@ -1,7 +1,7 @@
 use nu_plugin::{EngineInterface, EvaluatedCall, PluginCommand};
 use nu_protocol::{Example, LabeledError, PipelineData, Signature, SyntaxShape};
 
-use super::{Build, builder, closure_arg, data_flags, source_arg};
+use super::{Build, builder, closure_arg, color_flag, data_flags, source_arg};
 use crate::GuiPlugin;
 use crate::model::Kind;
 
@@ -27,7 +27,7 @@ the --from value."
 
     fn signature(&self) -> Signature {
         source_arg(
-            data_flags(builder("gui progress"))
+            color_flag(data_flags(builder("gui progress")), "Bar color")
                 .named("value", SyntaxShape::Number, "Starting value.", None)
                 .named(
                     "total",
@@ -51,7 +51,7 @@ the --from value."
     fn run(
         &self,
         _plugin: &GuiPlugin,
-        _engine: &EngineInterface,
+        engine: &EngineInterface,
         call: &EvaluatedCall,
         input: PipelineData,
     ) -> Result<PipelineData, LabeledError> {
@@ -69,6 +69,6 @@ the --from value."
         };
         let mut build = Build::new(call, input, "progress", kind)?;
         build.widget.source = closure_arg(call, 0)?;
-        build.finish()
+        build.finish(engine)
     }
 }

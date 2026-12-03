@@ -24,8 +24,9 @@ impl PluginCommand for Gui {
 
 Builders take nothing, a gui value, or data. Containers (row, column, split, tab, box, form) take their
 children as a list of gui values built in subexpressions. Widgets get ids like table-0 unless --id is
-given. A widget shows, in order of preference: its --data, what its closure returns for its --from
-widget's current value, data piped into its subexpression, then the pipeline's data.
+given. A widget shows, in order of preference: what its closure returns for its --from widget's
+current value, its --data or data piped into its subexpression, data piped into a container it's
+in, then the pipeline's data.
 
 Every hook gets the state record {action, event, focused, selected, values, ...} as $in and returns:
   nothing                                   no change
@@ -33,9 +34,13 @@ Every hook gets the state record {action, event, focused, selected, values, ...}
   {action: quit}                            close the window
   {action: update, values?: {id: v}, data?, title?}   set widget values, replace data, retitle
   {action: notify, message: str, level?: info|success|warning|error}   show a toast
+  {action: confirm, message: str, title?}   ask OK or Cancel, then run the hook again
   anything else                             replaces the pipeline data, so tables showing it redraw
 
-`gui debug` runs the same GUI without a window and replays --events, for tests and scripts."#
+An update can also select, scroll, focus, open a dialog or panel, and keep vars for later hooks.
+
+`gui debug` runs the same GUI without a window and replays --events, for tests and scripts. The docs
+folder of the repository has a page for every command."#
     }
 
     fn signature(&self) -> Signature {

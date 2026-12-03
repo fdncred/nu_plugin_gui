@@ -358,3 +358,145 @@ fn a_badly_shaped_panel_is_an_error() -> Result<(), ShellError> {
     );
     Ok(())
 }
+
+#[test]
+fn search_filters_a_tree_and_opens_the_way_to_matches() -> Result<(), ShellError> {
+    let out = eval(
+        "({a: {needle: 1, hay: 2}, b: 3, c: {x: 4}}
+          | gui search --id s
+          | gui tree --id t
+          | gui debug --events [{change: s, value: needle}]).widgets.1",
+    )?;
+    let tree = out.as_record()?;
+    assert_eq!(tree.get("nodes"), Some(&Value::test_int(1)));
+    assert_eq!(
+        tree.get("open"),
+        Some(&Value::test_list(vec![Value::test_string("a")]))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_sorted_table_shows_its_rows_in_order_and_hooks_step_through_them() -> Result<(), ShellError> {
+    let out = eval(
+        "[[n]; [2] [3] [1]]
+         | gui table --id t
+         | gui bind j {|s| {action: update, select: {t: {position: ($s.values.t.position + 1)}}} }
+         | gui debug --events [
+             {sort: t, column: n, descending: true}
+             {select: t, index: 1}
+             {key: j}
+             {key: j}
+             {key: j}
+           ]",
+    )?;
+    let t = out
+        .as_record()?
+        .get("values")
+        .expect("values")
+        .as_record()?
+        .get("t")
+        .expect("t")
+        .as_record()?;
+    // Shown biggest first: 3 (index 1), 2 (index 0), 1 (index 2). Three
+    // steps down from the top stop at the last row shown.
+    assert_eq!(t.get("index"), Some(&Value::test_int(2)));
+    assert_eq!(t.get("position"), Some(&Value::test_int(2)));
+    assert_eq!(t.get("shown"), Some(&Value::test_int(3)));
+    Ok(())
+}
+
+#[test]
+fn unsorting_puts_the_rows_back_in_data_order() -> Result<(), ShellError> {
+    let out = eval(
+        "([[n]; [2] [1]]
+          | gui table --id t
+          | gui debug --events [{sort: t, column: n} {select: t, index: 0} {sort: t, column: null}]).values.t.position",
+    )?;
+    assert_eq!(out, Value::test_int(0));
+    Ok(())
+}
+
+#[test]
+fn a_hook_asks_and_gets_the_answer() -> Result<(), ShellError> {
+    let ask = "gui label '' --id said | gui button Delete --id del {|s|
+        if $s.event.kind == confirm {
+            {action: update, values: {said: $'($s.event.id): ($s.event.message) ($s.event.value)'}}
+        } else {
+            {action: confirm, message: 'Delete it?'}
+        }
+    }";
+    let waiting = eval(&format!(
+        "({ask} | gui debug --events [{{click: del}}]).question"
+    ))?;
+    assert_eq!(
+        waiting.as_record()?.get("message"),
+        Some(&Value::test_string("Delete it?"))
+    );
+    let answered = eval(&format!(
+        "({ask} | gui debug --events [{{click: del}} {{confirm: false}}]).values.said"
+    ))?;
+    assert_eq!(answered, Value::test_string("del: Delete it? false"));
+    Ok(())
+}
+
+#[test]
+fn number_date_and_color_read_what_they_are_given() -> Result<(), ShellError> {
+    let out = eval(
+        "gui number --id n --max 5 | gui date --id d | gui color --id c
+         | gui debug --events [{change: n, value: '7'} {change: d, value: '2026-12-03'} {change: c, value: '#ABC'}]",
+    )?;
+    let values = out
+        .as_record()?
+        .get("values")
+        .expect("values")
+        .as_record()?;
+    assert_eq!(values.get("n"), Some(&Value::test_int(5)));
+    assert_eq!(values.get("c"), Some(&Value::test_string("#aabbcc")));
+    let Some(Value::Date { val, .. }) = values.get("d") else {
+        panic!("expected a date, got {:?}", values.get("d"));
+    };
+    assert_eq!(val.date_naive().to_string(), "2026-12-03");
+    Ok(())
+}
+
+#[test]
+fn a_hook_that_sets_a_color_it_cannot_read_warns() -> Result<(), ShellError> {
+    let out = eval(
+        "gui color --id c --value '#112233'
+         | gui button x --id x {|| {action: update, values: {c: blue}} }
+         | gui debug --events [{click: x}]",
+    )?;
+    let rec = out.as_record()?;
+    let values = rec.get("values").expect("values").as_record()?;
+    assert_eq!(
+        values.get("c"),
+        Some(&Value::test_string("#112233")),
+        "kept"
+    );
+    let notices = rec.get("notices").expect("notices").as_list()?;
+    assert_eq!(notices.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn colored_cells_sort_and_match_by_the_text_they_show() -> Result<(), ShellError> {
+    // Escape bytes sort before letters, so sorting by the raw string would
+    // put both colored names first.
+    let rows = r#"[[name]; ["\e[31mzebra\e[0m"] [apple] ["\e[32mmango\e[0m"]]"#;
+    let first = eval(&format!(
+        "({rows}
+          | gui table --id t
+          | gui bind j {{|| {{action: update, select: {{t: {{position: 0}}}}}} }}
+          | gui debug --events [{{sort: t, column: name}} {{key: j}}]).values.t.index"
+    ))?;
+    assert_eq!(first, Value::test_int(1), "apple sorts first");
+    for (query, shown) in [("zeb", 1), ("31m", 0)] {
+        let out = eval(&format!(
+            "({rows} | gui search --id q | gui table --id t
+              | gui debug --events [{{change: q, value: '{query}'}}]).widgets.1.visible"
+        ))?;
+        assert_eq!(out, Value::test_int(shown), "{query}");
+    }
+    Ok(())
+}

@@ -17,7 +17,8 @@ impl PluginCommand for GuiSlider {
     }
 
     fn description(&self) -> &str {
-        "Add a slider. Its value is a number: an int when --min, --max and --step are all ints."
+        "Add a slider. Its value is a number: an int when --min, --max, --step and --value are \
+all ints."
     }
 
     fn signature(&self) -> Signature {
@@ -70,7 +71,7 @@ impl PluginCommand for GuiSlider {
     fn run(
         &self,
         _plugin: &GuiPlugin,
-        _engine: &EngineInterface,
+        engine: &EngineInterface,
         call: &EvaluatedCall,
         input: PipelineData,
     ) -> Result<PipelineData, LabeledError> {
@@ -103,6 +104,6 @@ impl PluginCommand for GuiSlider {
         };
         let mut build = Build::new(call, input, "slider", Kind::Slider(opts))?;
         build.widget.hooks.on_change = closure_flag(call, "on-change")?;
-        build.finish()
+        build.finish(engine)
     }
 }

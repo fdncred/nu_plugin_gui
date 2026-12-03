@@ -22,7 +22,8 @@ impl PluginCommand for GuiTree {
 
     fn extra_description(&self) -> &str {
         "Records show their keys, lists their indexes. Its value is {path, value} for the \
-highlighted node; with --walk the value is {name, type, size}. --walk reads at most 10000 entries."
+highlighted node; with --walk, value is the entry's {name, type, size}, its name a full path and \
+no size for a folder. --walk reads at most 10000 entries."
     }
 
     fn signature(&self) -> Signature {
@@ -73,7 +74,7 @@ highlighted node; with --walk the value is {name, type, size}. --walk reads at m
     fn run(
         &self,
         _plugin: &GuiPlugin,
-        _engine: &EngineInterface,
+        engine: &EngineInterface,
         call: &EvaluatedCall,
         input: PipelineData,
     ) -> Result<PipelineData, LabeledError> {
@@ -85,6 +86,6 @@ highlighted node; with --walk the value is {name, type, size}. --walk reads at m
         build.widget.source = closure_arg(call, 0)?;
         build.widget.hooks.on_select = closure_flag(call, "on-select")?;
         build.widget.hooks.on_submit = closure_flag(call, "on-submit")?;
-        build.finish()
+        build.finish(engine)
     }
 }

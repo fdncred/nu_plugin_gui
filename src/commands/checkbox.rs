@@ -47,7 +47,7 @@ impl PluginCommand for GuiCheckbox {
     fn run(
         &self,
         _plugin: &GuiPlugin,
-        _engine: &EngineInterface,
+        engine: &EngineInterface,
         call: &EvaluatedCall,
         input: PipelineData,
     ) -> Result<PipelineData, LabeledError> {
@@ -57,6 +57,6 @@ impl PluginCommand for GuiCheckbox {
         };
         let mut build = Build::new(call, input, "checkbox", kind)?;
         build.widget.hooks.on_change = closure_flag(call, "on-change")?;
-        build.finish()
+        build.finish(engine)
     }
 }

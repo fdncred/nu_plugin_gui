@@ -57,16 +57,16 @@ its close button closes it too. A later gui panel wins."
     fn run(
         &self,
         _plugin: &GuiPlugin,
-        _engine: &EngineInterface,
+        engine: &EngineInterface,
         call: &EvaluatedCall,
         input: PipelineData,
     ) -> Result<PipelineData, LabeledError> {
         let span = call.head;
-        let mut app = GuiApp::from_input(input, span)?;
+        let (mut app, stream) = GuiApp::from_input(input, false, span)?;
         app.panel = Some(MarkdownPage {
             title: call.get_flag("title")?,
             markdown: call.req(0)?,
         });
-        Ok(app.into_pipeline(span))
+        Ok(crate::stream::finish(engine, app, stream, span)?)
     }
 }

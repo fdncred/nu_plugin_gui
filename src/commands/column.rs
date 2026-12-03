@@ -51,7 +51,7 @@ row, split or tab, or to scroll a long form with --scroll."
     fn run(
         &self,
         _plugin: &GuiPlugin,
-        _engine: &EngineInterface,
+        engine: &EngineInterface,
         call: &EvaluatedCall,
         input: PipelineData,
     ) -> Result<PipelineData, LabeledError> {
@@ -60,6 +60,6 @@ row, split or tab, or to scroll a long form with --scroll."
             gap: gap.map(|g| g as f32),
             scroll: call.has_flag("scroll")?,
         };
-        Build::container(call, input, "column", 0, kind)?.finish()
+        Build::container(call, input, "column", 0, kind)?.finish(engine)
     }
 }

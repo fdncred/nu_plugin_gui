@@ -24,7 +24,7 @@ impl PluginCommand for GuiPreview {
 
     fn extra_description(&self) -> &str {
         "Without --from it follows the first table, tree or list in the window. Without a closure it \
-shows the file the row names (a string, or the row's name or path column) with its syntax highlighted, \
+shows the file the row names (a string, or the row's path or name column) with its syntax highlighted, \
 a directory listing, or the row itself. Nushell files are colored by the shell's nu-highlight, and a \
 Markdown file (.md, .markdown) shows rendered. With a closure it shows what the closure returns for \
 the row. ANSI colors in the text, as nu-highlight, ansi or bat --color=always write them, are drawn \
@@ -84,7 +84,7 @@ as colors."
     fn run(
         &self,
         _plugin: &GuiPlugin,
-        _engine: &EngineInterface,
+        engine: &EngineInterface,
         call: &EvaluatedCall,
         input: PipelineData,
     ) -> Result<PipelineData, LabeledError> {
@@ -99,6 +99,6 @@ as colors."
         };
         let mut build = Build::new(call, input, "preview", kind)?;
         build.widget.source = closure_arg(call, 0)?;
-        build.finish()
+        build.finish(engine)
     }
 }

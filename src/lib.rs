@@ -20,10 +20,12 @@
 pub mod commands;
 pub mod model;
 pub mod runtime;
+pub mod stream;
 pub mod term;
 pub mod ui;
 
-use nu_plugin::{Plugin, PluginCommand};
+use nu_plugin::{EngineInterface, Plugin, PluginCommand};
+use nu_protocol::{CustomValue, LabeledError};
 
 /// The plugin: every `gui` command.
 pub struct GuiPlugin;
@@ -66,11 +68,26 @@ impl Plugin for GuiPlugin {
             Box::new(GuiRadio),
             Box::new(GuiSelect),
             Box::new(GuiSlider),
+            Box::new(GuiNumber),
+            Box::new(GuiDate),
+            Box::new(GuiColor),
             Box::new(GuiSearch),
             // Data
             Box::new(GuiTable),
             Box::new(GuiTree),
             Box::new(GuiList),
         ]
+    }
+
+    /// A `gui` value that named kept streams was dropped (see [`stream`]).
+    fn custom_value_dropped(
+        &self,
+        engine: &EngineInterface,
+        custom_value: Box<dyn CustomValue>,
+    ) -> Result<(), LabeledError> {
+        if let Some(app) = custom_value.as_any().downcast_ref::<model::GuiApp>() {
+            stream::dropped(engine, app)?;
+        }
+        Ok(())
     }
 }

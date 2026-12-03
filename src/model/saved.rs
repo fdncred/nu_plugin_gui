@@ -194,8 +194,10 @@ mod tests {
 
     #[test]
     fn the_file_is_in_nushells_config_directory() {
-        let xdg = SavedSettings::file(Some("/xdg")).expect("a path");
-        assert_eq!(xdg, Path::new("/xdg/nushell").join(FILE_NAME));
+        // `/xdg` has no drive letter, so Windows doesn't count it as absolute.
+        let root = if cfg!(windows) { r"C:\xdg" } else { "/xdg" };
+        let xdg = SavedSettings::file(Some(root)).expect("a path");
+        assert_eq!(xdg, Path::new(root).join("nushell").join(FILE_NAME));
         let system = SavedSettings::file(Some("relative")).expect("a config dir");
         assert!(system.ends_with(Path::new("nushell").join(FILE_NAME)));
         assert_ne!(system, Path::new("relative/nushell").join(FILE_NAME));

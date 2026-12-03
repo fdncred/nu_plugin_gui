@@ -7,21 +7,28 @@
 //! events flow back as session [`Event`]s.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use futures::StreamExt as _;
 use futures::channel::oneshot;
 use gpui::base::actions::{Cancel, Confirm};
 use gpui::base::{ScrollBounce, Tree as TreeView, TreeEvent};
-use gpui::component::button::{Button, ButtonVariants as _};
+use gpui::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
+use gpui::component::calendar::Date as CalendarDate;
 use gpui::component::chart::{AreaChart, BarChart, LineChart, PieChart};
 use gpui::component::checkbox::Checkbox;
+use gpui::component::color_picker::{ColorPickerEvent, ColorPickerState, ColorSelect};
+use gpui::component::date_picker::{DatePicker, DatePickerEvent, DatePickerState};
 use gpui::component::form::{field, v_form};
-use gpui::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui::component::input::{
+    Input, InputEvent, InputState, MaskPattern, NumberInput, Textarea, TextareaState,
+};
+use gpui::component::kbd::Kbd;
 use gpui::component::list::{List, ListEvent, ListItem, ListState};
 use gpui::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui::component::notification::Notification;
@@ -46,40 +53,48 @@ use gpui::component::{
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable as _, Font,
-    FontStyle, FontWeight, HighlightStyle, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
-    KeybindingKeystroke, Keystroke, ListAlignment, ListHorizontalSizingBehavior, ListOffset,
-    ListState as LinesState, MouseDownEvent, ObjectFit, ParentElement, Pixels, Render,
+    AnyElement, App, AppContext as _, ClickEvent, Context, Entity, FocusHandle, Focusable as _,
+    Font, FontStyle, FontWeight, HighlightStyle, Hsla, InteractiveElement, IntoElement,
+    KeyDownEvent, KeybindingKeystroke, Keystroke, ListAlignment, ListHorizontalSizingBehavior,
+    ListOffset, ListState as LinesState, MouseDownEvent, ObjectFit, ParentElement, Pixels, Render,
     ScrollHandle, ScrollStrategy, SharedString, StatefulInteractiveElement as _, StyleRefinement,
     Styled, StyledImage as _, StyledText, Subscription, Task, TextRun, UniformListScrollHandle,
-    Window, canvas, div, img, list, px, relative, uniform_list,
+    WeakEntity, Window, canvas, div, img, list, px, relative, uniform_list,
 };
 use nu_protocol::{Span, Value};
 use unicode_width::UnicodeWidthStr as _;
 
-use super::controls::{ItemsDelegate, OnCheck, Rows, RowsDelegate};
+use super::controls::{self, Choice, ItemsDelegate, OnCheck, OnSort, Rows, RowsDelegate};
 use super::style;
 use crate::model::Session;
-use crate::model::hooks::{self, Level, MarkdownPage};
+use crate::model::hooks::{self, Level, MarkdownPage, Question};
 use crate::model::inspect::{self, EventLog};
 use crate::model::ls_colors::NameStyles;
 use crate::model::paint::{Painted, Spans, Style as TermStyle};
+use crate::model::pickers;
 use crate::model::saved::{Pick, SavedSettings};
-use crate::model::session::{Effect, Event, slider_value};
+use crate::model::session::{Effect, Event, normalize_chord, slider_value};
 use crate::model::size::Size;
 use crate::model::text;
 use crate::model::theme::ThemeChoice;
-use crate::model::tree::TreeNode;
-use crate::model::widget::{ChartKind, Kind, LabelPlacement, MenuItem, Variant, Widget};
+use crate::model::tree::{self, TreeNode};
+use crate::model::widget::{
+    ChartKind, Kind, LabelPlacement, MenuItem, NumberOptions, Variant, Widget,
+};
 use crate::model::{ansi, syntax};
 use crate::runtime::{CallError, CallRequest, Launch, WindowSettings};
+use crate::stream::Readers;
 
 mod inspector;
 
-use inspector::{Inspector, TOGGLE_KEY, docked_width};
+use inspector::{Inspector, docked_width};
 
 /// Key context of the window, for key bindings.
 const KEY_CONTEXT: &str = "NuGui";
+
+/// How often the window takes the rows that piped streams produced: about
+/// three frames, so a fast stream redraws a table 20 times a second.
+const STREAM_TICK: Duration = Duration::from_millis(50);
 
 /// The keys that open the settings, as the settings and the button's
 /// tooltip name them: the platform's settings shortcut.
@@ -110,6 +125,12 @@ enum FontRole {
 /// The event kind a `--refresh` tick gives its hook.
 const REFRESH: &str = "refresh";
 
+/// The space between a toast and the edges it sits against.
+const TOAST_MARGIN: f32 = 16.;
+
+/// The status bar's height, which a toast sits above.
+const STATUS_BAR_ROOM: f32 = 32.;
+
 /// How long a hook runs before the window says it is working. Most hooks
 /// finish well inside it, and a popup that flashes is worse than none.
 const BUSY_DELAY: Duration = Duration::from_millis(300);
@@ -118,8 +139,10 @@ const BUSY_DELAY: Duration = Duration::from_millis(300);
 enum Control {
     Input(Entity<InputState>),
     Textarea(Entity<TextareaState>),
-    Select(Entity<SelectState<SearchableVec<String>>>),
+    Select(Entity<SelectState<SearchableVec<Choice>>>),
     Slider(Entity<SliderState>),
+    Date(Entity<DatePickerState>),
+    Color(Entity<ColorPickerState>),
     Table(Entity<TableState<RowsDelegate>>),
     List(Entity<ListState<ItemsDelegate>>),
     Tree(TreeControl),
@@ -315,11 +338,14 @@ enum Pending {
     /// `busy`: a one-off action started it (a click, Enter, a key bind, a
     /// menu item), so the window says when it runs long. Hooks that run per
     /// keystroke, drag step or tick, `--refresh` ones included, stay quiet.
-    /// `widget` and `kind` name the event that ran it.
+    /// `widget` and `kind` name the event that ran it. `closure` and
+    /// `event` are the hook and its event, for a question it asks.
     Hook {
         busy: bool,
         widget: String,
         kind: String,
+        closure: nu_protocol::engine::Closure,
+        event: Value,
     },
     Source {
         id: String,
@@ -327,12 +353,9 @@ enum Pending {
     },
 }
 
-/// A hook waiting its turn: its input is built from `event` when it starts.
-struct QueuedHook {
-    closure: nu_protocol::engine::Closure,
-    event: Value,
-    pending: Pending,
-}
+/// A hook waiting its turn ([`Pending::Hook`]): its input is built from
+/// its event when it starts.
+struct QueuedHook(Pending);
 
 /// What a session revision and theme a [`PaintedText`] was made for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -493,10 +516,12 @@ pub struct GuiWindow {
     done: bool,
     /// gpui-component's list confirms on a single click as well as on Enter.
     /// These tell the two apart: `list_enter` is set when Enter dispatches
-    /// the list's `Confirm` action, and `list_clicks` holds the click count
-    /// of the last mouse press on a list. Only Enter and double-clicks submit.
+    /// the list's `Confirm` action, and `row_clicks` holds the click count
+    /// of the last mouse press on a list or table. Only Enter and
+    /// double-clicks submit, and not a double-click on a check box, which
+    /// sets `row_clicks` to 0.
     list_enter: bool,
-    list_clicks: usize,
+    row_clicks: usize,
     /// Colored preview text by widget id, and the highlighting under way
     /// for each. Replacing a task drops it, so a preview that moved on to
     /// another file stops waiting for the old one.
@@ -524,11 +549,21 @@ pub struct GuiWindow {
     /// What happened in the window, for the inspector. It is kept from the
     /// start, so opening the inspector shows what led up to it.
     events: EventLog,
-    /// The inspector, while it is open (F12).
+    /// The inspector, while it is open (see `inspector_key`).
     inspector: Option<Inspector>,
+    /// The key that opens and closes the inspector (`inspector_key` in the
+    /// config); `None` if it can't be read, which the config check stops.
+    inspector_key: Option<KeybindingKeystroke>,
     /// Counts the times the session may have changed, so the inspector
     /// works out a widget's facts again only then.
     changes: u64,
+    /// Keys typed while a hook the user started was queued or running,
+    /// sent on once it finishes, so a key after a bind whose hook moves
+    /// focus goes where that hook put it.
+    held_keys: Vec<Keystroke>,
+    /// The last mouse press landed on a page of text (a hook's panel,
+    /// Markdown, a preview), which took focus to select from.
+    text_pressed: bool,
     /// The window is drawn in the terminal (`gui run --term`).
     in_terminal: bool,
     _subscriptions: Vec<Subscription>,
@@ -545,6 +580,7 @@ impl GuiWindow {
     ) -> Self {
         let Launch {
             mut session,
+            readers,
             settings,
             calls,
             ..
@@ -554,6 +590,8 @@ impl GuiWindow {
         let settings_button = settings.settings_button;
         let mut this = Self {
             session,
+            inspector_key: super::parse_chord(&settings.inspector_key)
+                .map(KeybindingKeystroke::from_keystroke),
             settings,
             calls,
             controls: HashMap::new(),
@@ -561,7 +599,7 @@ impl GuiWindow {
             chords: Vec::new(),
             done: false,
             list_enter: false,
-            list_clicks: 0,
+            row_clicks: 0,
             painted: HashMap::new(),
             painting: HashMap::new(),
             hook_queue: VecDeque::new(),
@@ -576,6 +614,8 @@ impl GuiWindow {
             events: EventLog::default(),
             inspector: None,
             changes: 0,
+            held_keys: Vec::new(),
+            text_pressed: false,
             in_terminal,
             _subscriptions: Vec::new(),
         };
@@ -590,6 +630,10 @@ impl GuiWindow {
             });
             true
         });
+
+        if this.session.type_colors().has_closures() {
+            this.ask_for_colors(cx);
+        }
 
         if let Some(refresh) = this.settings.refresh {
             cx.spawn_in(window, async move |this, cx| {
@@ -607,6 +651,10 @@ impl GuiWindow {
                 }
             })
             .detach();
+        }
+
+        if readers.is_live() {
+            this.read_streams(readers, window, cx);
         }
 
         if let Some(path) = this.settings.snapshot.clone() {
@@ -653,6 +701,96 @@ impl GuiWindow {
         this
     }
 
+    /// Show the rows of the streams piped into the GUI as they arrive,
+    /// checking for them each [`STREAM_TICK`]. Closing the window drops
+    /// `readers`, which stops reading.
+    fn read_streams(&self, mut readers: Readers, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            while readers.is_live() {
+                cx.background_executor().timer(STREAM_TICK).await;
+                let mut arrived: Vec<(Vec<String>, Vec<Value>)> = Vec::new();
+                readers.poll(Duration::ZERO, |owners, rows| {
+                    arrived.push((owners.to_vec(), rows));
+                });
+                let alive = this.update_in(cx, |this, window, cx| {
+                    if this.done {
+                        return false;
+                    }
+                    if !arrived.is_empty() {
+                        let effects = arrived
+                            .into_iter()
+                            .flat_map(|(owners, rows)| this.session.append_rows(&owners, rows))
+                            .collect();
+                        this.run_effects(effects, false, window, cx);
+                        cx.notify();
+                    }
+                    true
+                });
+                if !matches!(alive, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Run `color_config`'s closures for the values drawn with them, in
+    /// batches, and redraw as their colors arrive. A value is asked about
+    /// the first time it is drawn.
+    fn ask_for_colors(&self, cx: &mut Context<Self>) {
+        let types = self.session.type_colors().clone();
+        let mut wanted = types.watch();
+        let calls = self.calls.clone();
+        cx.spawn(async move |this, cx| {
+            while wanted.next().await.is_some() {
+                // Values drawn while the last batch ran come in one batch.
+                while wanted.try_recv().is_ok() {}
+                let asks = types.take_wanted();
+                if asks.is_empty() {
+                    continue;
+                }
+                let (reply, answers) = oneshot::channel();
+                let pairs = asks
+                    .iter()
+                    .map(|ask| (ask.closure.clone(), ask.value.clone()))
+                    .collect();
+                if calls
+                    .send(CallRequest::Colors { asks: pairs, reply })
+                    .is_err()
+                {
+                    break;
+                }
+                let Ok(answers) = answers.await else {
+                    break;
+                };
+                for (ask, answer) in asks.iter().zip(&answers) {
+                    types.answer(ask, answer.as_ref());
+                }
+                let alive = this.update(cx, |this, cx| {
+                    this.redraw_data_widgets(cx);
+                    !this.done
+                });
+                if !matches!(alive, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Draw the tables and lists again, as new colors for their values
+    /// arrived.
+    fn redraw_data_widgets(&mut self, cx: &mut Context<Self>) {
+        for slot in self.controls.values() {
+            match &slot.control {
+                Control::Table(state) => state.update(cx, |_, cx| cx.notify()),
+                Control::List(state) => state.update(cx, |_, cx| cx.notify()),
+                _ => {}
+            }
+        }
+        cx.notify();
+    }
+
     /// Ctrl-C in the shell: finish as if the user had closed the window.
     /// The caller then removes the window.
     pub fn close_from_shell(&mut self) {
@@ -670,7 +808,12 @@ impl GuiWindow {
         // flashing over each would get in the way of the next.
         let busy = matches!(
             event,
-            Event::Click(_) | Event::Submit(_) | Event::Key(_) | Event::Menu(..) | Event::Check(..)
+            Event::Click(_)
+                | Event::Submit(_)
+                | Event::Key(_)
+                | Event::Menu(..)
+                | Event::Check(..)
+                | Event::Confirm(_)
         );
         if !self.session.is_finished() && !matches!(event, Event::Refresh) {
             self.events.push(
@@ -702,11 +845,13 @@ impl GuiWindow {
                     if busy {
                         self.hook_started(cx);
                     }
-                    self.hook_queue.push_back(QueuedHook {
+                    self.hook_queue.push_back(QueuedHook(Pending::Hook {
+                        busy,
+                        widget,
+                        kind,
                         closure,
                         event,
-                        pending: Pending::Hook { busy, widget, kind },
-                    });
+                    }));
                     self.next_hook(window, cx);
                 }
                 Effect::Source {
@@ -736,7 +881,7 @@ impl GuiWindow {
                         Level::Warning => Notification::warning(message),
                         Level::Error => Notification::error(message),
                     };
-                    window.push_notification(note, cx);
+                    self.toast(note, window, cx);
                 }
                 Effect::Focus(id) => {
                     self.events.push(Some(&id), "focused by a hook".into());
@@ -745,6 +890,11 @@ impl GuiWindow {
                 Effect::Dialog(dialog) => {
                     self.events.push(None, "dialog opened".into());
                     self.open_dialog(dialog, window, cx);
+                }
+                Effect::Confirm(question) => {
+                    self.events
+                        .push(None, format!("asked {:?}", question.message));
+                    self.ask(question, window, cx);
                 }
                 Effect::Title(title) => {
                     self.events.push(None, format!("title set to {title:?}"));
@@ -765,22 +915,26 @@ impl GuiWindow {
         if self.hook_running || self.session.is_finished() {
             return;
         }
-        let Some(QueuedHook {
+        let Some(QueuedHook(pending)) = self.hook_queue.pop_front() else {
+            return;
+        };
+        let Pending::Hook {
+            widget,
+            kind,
             closure,
             event,
-            pending,
-        }) = self.hook_queue.pop_front()
+            ..
+        } = &pending
         else {
             return;
         };
-        if let Pending::Hook { widget, kind, .. } = &pending
-            && kind != REFRESH
-        {
+        if kind != REFRESH {
             self.events
                 .push(Some(widget), format!("{kind} hook started"));
         }
         self.hook_running = true;
-        let input = self.session.state_record(Some(event));
+        let input = self.session.state_record(Some(event.clone()));
+        let closure = closure.clone();
         self.eval(closure, input, pending, window, cx);
     }
 
@@ -808,6 +962,9 @@ impl GuiWindow {
                 self.hook_running = false;
                 if busy {
                     self.hook_finished();
+                    if !self.hooks_running.any() {
+                        self.release_keys(window, cx);
+                    }
                 }
             }
             return;
@@ -821,7 +978,13 @@ impl GuiWindow {
                 .map_err(|err| err.to_string());
             let _ = this.update_in(cx, |this, window, cx| {
                 match pending {
-                    Pending::Hook { busy, widget, kind } => {
+                    Pending::Hook {
+                        busy,
+                        widget,
+                        kind,
+                        closure,
+                        event,
+                    } => {
                         let outcome = hooks::outcome(result);
                         let text = inspect::describe_hook(&kind, &outcome, started.elapsed());
                         if kind == REFRESH {
@@ -830,13 +993,16 @@ impl GuiWindow {
                             this.events.push(Some(&widget), text);
                         }
                         this.hook_running = false;
-                        let effects = this.session.apply_outcome(outcome);
+                        let effects = this.session.apply_outcome(&closure, &event, outcome);
                         // A hook it leads to is counted before this one
                         // counts as finished, so the busy popup stays up
                         // between.
                         this.run_effects(effects, busy, window, cx);
                         if busy {
                             this.hook_finished();
+                            if !this.hooks_running.any() {
+                                this.release_keys(window, cx);
+                            }
                         }
                         this.next_hook(window, cx);
                     }
@@ -876,6 +1042,51 @@ impl GuiWindow {
         }
     }
 
+    /// Hold a key while a hook the user started is queued or running (see
+    /// [`GuiWindow::held_keys`]). The keys that close the window or open
+    /// the inspector go through at once.
+    fn hold_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let key = &event.keystroke;
+        // Escape closes the window, or the dialog a hook opened, even while
+        // a hook runs.
+        let passes = platform_chord(key, "w")
+            || (key.key == "escape" && !key.modifiers.modified())
+            || self.is_inspector_key(key);
+        if !self.hooks_running.any() || passes {
+            return;
+        }
+        cx.stop_propagation();
+        self.held_keys.push(key.clone());
+    }
+
+    /// Send the held keys on, in order, to where focus is now. A key that
+    /// starts another hook holds the ones after it again.
+    fn release_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.held_keys.is_empty() {
+            return;
+        }
+        let keys = std::mem::take(&mut self.held_keys);
+        window.defer(cx, move |window, cx| {
+            for key in keys {
+                window.dispatch_keystroke(key, cx);
+            }
+        });
+    }
+
+    fn is_inspector_key(&self, key: &Keystroke) -> bool {
+        self.inspector_key
+            .as_ref()
+            .is_some_and(|k| key.should_match(k))
+    }
+
+    /// The inspector's key as this OS writes keys, such as `F12` or `⌃I`.
+    fn inspector_key_text(&self, cx: &App) -> String {
+        self.inspector_key.as_ref().map_or_else(
+            || self.settings.inspector_key.clone(),
+            |k| k.display(cx.platform_info().os).to_string(),
+        )
+    }
+
     fn send_done(&mut self) {
         if !self.done {
             self.done = true;
@@ -895,7 +1106,7 @@ impl GuiWindow {
         let bound = self
             .chords
             .iter()
-            .find(|(_, c)| crate::model::session::normalize_chord(c) == "escape")
+            .find(|(_, c)| normalize_chord(c) == "escape")
             .map(|(_, c)| c.clone());
         self.dispatch(bound.map_or(Event::Close, Event::Key), window, cx);
     }
@@ -917,7 +1128,7 @@ impl GuiWindow {
         // gets here, so Escape closes that first.
         let key = &event.keystroke;
         let plain = |name: &str| key.key == name && !key.modifiers.modified();
-        if plain(TOGGLE_KEY) {
+        if self.is_inspector_key(key) {
             cx.stop_propagation();
             self.toggle_inspector(window, cx);
         } else if plain("escape") || platform_chord(key, "w") {
@@ -926,7 +1137,72 @@ impl GuiWindow {
         } else if platform_chord(key, ",") {
             cx.stop_propagation();
             self.open_settings(window, cx);
+        } else if self.hand_back_key(key, window, cx) {
+            cx.stop_propagation();
         }
+    }
+
+    /// A key that reached the window while a page of text has focus, a
+    /// hook's panel, a preview or Markdown that was clicked to select from:
+    /// the widget used last gets it back, with the key, so the arrows keep
+    /// moving a table after a click on the text beside it. Copying and
+    /// selecting all stay with the text.
+    ///
+    /// # Returns
+    ///
+    /// Whether the key went to that widget.
+    fn hand_back_key(&self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if platform_chord(key, "c") || platform_chord(key, "a") {
+            return false;
+        }
+        let in_text = self.text_pressed
+            && window
+                .focused(cx)
+                .is_some_and(|f| f != self.focus && !self.controls_contain(&f, window, cx));
+        let Some(handle) = self
+            .session
+            .focused
+            .as_deref()
+            .filter(|_| in_text)
+            .and_then(|id| self.control_focus(id, cx))
+        else {
+            return false;
+        };
+        window.focus(&handle, cx);
+        let key = key.clone();
+        // Sent once this key's handling is over, to where focus is now.
+        window.defer(cx, move |window, cx| {
+            window.dispatch_keystroke(key, cx);
+        });
+        true
+    }
+
+    /// Note a press on a page of text, which [`GuiWindow::hand_back_key`]
+    /// looks for.
+    fn press_text(&mut self, _: &MouseDownEvent, _: &mut Window, _: &mut Context<Self>) {
+        self.text_pressed = true;
+    }
+
+    /// Whether focus is inside one of the window's focusable controls.
+    fn controls_contain(&self, focused: &FocusHandle, window: &Window, cx: &App) -> bool {
+        self.controls.keys().any(|id| {
+            self.control_focus(id, cx)
+                .is_some_and(|h| h == *focused || h.contains(focused, window))
+        })
+    }
+
+    /// The focus handle of widget `id`'s control, when it takes focus.
+    fn control_focus(&self, id: &str, cx: &App) -> Option<FocusHandle> {
+        Some(match &self.controls.get(id)?.control {
+            Control::Input(state) => state.focus_handle(cx),
+            Control::Textarea(state) => state.focus_handle(cx),
+            Control::Table(state) => state.focus_handle(cx),
+            Control::List(state) => state.focus_handle(cx),
+            Control::Select(state) => state.focus_handle(cx),
+            Control::Date(state) => state.focus_handle(cx),
+            Control::Color(state) => state.focus_handle(cx),
+            _ => return None,
+        })
     }
 
     // -----------------------------------------------------------------
@@ -977,8 +1253,24 @@ impl GuiWindow {
             return;
         };
         if let Err(err) = SavedSettings::remember(path, pick) {
-            window.push_notification(Notification::error(err.to_string()), cx);
+            self.toast(Notification::error(err.to_string()), window, cx);
         }
+    }
+
+    /// Show a toast at the bottom right of the GUI: above the status bar
+    /// and left of the docked panels, where it covers the least. At the top
+    /// it covered the first fields of a form and the panels' headings.
+    fn toast(&self, note: Notification, window: &mut Window, cx: &mut Context<Self>) {
+        let docked = self.docked_panels();
+        // `as f32` converts the count; it is never more than 2.
+        let right = docked_width(window, docked) * docked as f32 + px(TOAST_MARGIN);
+        let bottom = px(TOAST_MARGIN + STATUS_BAR_ROOM * f32::from(self.has_status_bar()));
+        // The margins are the app's, shared by its windows; each toast
+        // sets them for the window it shows in.
+        let margins = &mut gpui::component::Theme::global_mut(cx).notification.margins;
+        margins.right = right;
+        margins.bottom = bottom;
+        window.push_notification(note.placement(gpui::Anchor::BottomRight), cx);
     }
 
     /// The settings' font pickers, made the first time: every installed
@@ -1071,6 +1363,8 @@ impl GuiWindow {
             Some(Control::Table(state)) => state.focus_handle(cx),
             Some(Control::List(state)) => state.focus_handle(cx),
             Some(Control::Select(state)) => state.focus_handle(cx),
+            Some(Control::Date(state)) => state.focus_handle(cx),
+            Some(Control::Color(state)) => state.focus_handle(cx),
             _ => return,
         };
         window.focus(&handle, cx);
@@ -1097,6 +1391,33 @@ impl GuiWindow {
                         .size_full(),
                 ),
             )
+        });
+    }
+
+    /// Ask a hook's question with OK and Cancel. Escape cancels.
+    fn ask(&mut self, question: Question, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            window.close_dialog(cx);
+        }
+        let answer = move |this: WeakEntity<Self>, yes: bool| {
+            move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                let _ = this.update(cx, |this, cx| {
+                    this.dispatch(Event::Confirm(yes), window, cx)
+                });
+                true
+            }
+        };
+        let this = cx.weak_entity();
+        window.open_alert_dialog(cx, move |alert, _window, _cx| {
+            let alert = match &question.title {
+                Some(title) => alert.title(SharedString::from(title.clone())),
+                None => alert,
+            };
+            alert
+                .confirm()
+                .description(SharedString::from(question.message.clone()))
+                .on_ok(answer(this.clone(), true))
+                .on_cancel(answer(this.clone(), false))
         });
     }
 
@@ -1148,7 +1469,7 @@ impl GuiWindow {
         Some(
             v_flex()
                 .flex_none()
-                .w(docked_width(window))
+                .w(docked_width(window, self.docked_panels()))
                 .h_full()
                 .border_l_1()
                 .border_color(theme.border)
@@ -1157,12 +1478,17 @@ impl GuiWindow {
                 .bg(theme.background)
                 .child(header)
                 .child(
-                    div().flex_1().min_h_0().p_3().child(
-                        TextView::new(&view)
-                            .selectable(true)
-                            .scrollable(true)
-                            .size_full(),
-                    ),
+                    div()
+                        .on_any_mouse_down(cx.listener(Self::press_text))
+                        .flex_1()
+                        .min_h_0()
+                        .p_3()
+                        .child(
+                            TextView::new(&view)
+                                .selectable(true)
+                                .scrollable(true)
+                                .size_full(),
+                        ),
                 )
                 .into_any_element(),
         )
@@ -1194,7 +1520,7 @@ impl GuiWindow {
         chords
             .into_iter()
             .filter_map(|chord| {
-                let normalized = crate::model::session::normalize_chord(&chord);
+                let normalized = normalize_chord(&chord);
                 Keystroke::parse_with_os(&normalized, os)
                     .ok()
                     .map(|k| (KeybindingKeystroke::from_keystroke(k), chord))
@@ -1205,6 +1531,63 @@ impl GuiWindow {
     // -----------------------------------------------------------------
     // Controls
     // -----------------------------------------------------------------
+
+    /// The field of a `gui number`. It takes only a number's characters,
+    /// steps by `--step` with its buttons and the arrow keys, and is brought
+    /// back into `--min` and `--max` when it loses focus.
+    fn number_input(
+        &mut self,
+        id: &str,
+        opts: &NumberOptions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        let text = self
+            .session
+            .value(id)
+            .and_then(|v| v.coerce_string().ok())
+            .unwrap_or_default();
+        let fraction = opts.ints.then_some(0);
+        let (min, max, step) = (opts.min, opts.max, opts.step);
+        let placeholder = opts.placeholder.clone().unwrap_or_default();
+        let state = cx.new(|cx| {
+            let state = InputState::new(window, cx)
+                .mask_pattern(MaskPattern::Number {
+                    separator: None,
+                    fraction,
+                })
+                .step(step)
+                .placeholder(placeholder)
+                .default_value(text);
+            let state = match min {
+                Some(min) => state.min(min),
+                None => state,
+            };
+            match max {
+                Some(max) => state.max(max),
+                None => state,
+            }
+        });
+        let wid = id.to_string();
+        let opts = opts.clone();
+        self._subscriptions.push(cx.subscribe_in(
+            &state,
+            window,
+            move |this, state: &Entity<InputState>, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    let text = state.read(cx).value().to_string();
+                    let value = pickers::number(&Value::string(text, Span::unknown()), &opts);
+                    this.dispatch(Event::Change(wid.clone(), value), window, cx);
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.dispatch(Event::Submit(wid.clone()), window, cx)
+                }
+                InputEvent::Focus => this.dispatch(Event::Focus(wid.clone()), window, cx),
+                _ => {}
+            },
+        ));
+        state
+    }
 
     fn build_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let widgets: Vec<Widget> = self.session.app.iter().into_iter().cloned().collect();
@@ -1301,7 +1684,7 @@ impl GuiWindow {
                     Control::Input(state)
                 }
                 Kind::Select(_) => {
-                    let items = self.item_texts(&w);
+                    let items = Choice::all(self.item_texts(&w));
                     let selected = self.session.selection(&id).highlight.map(IndexPath::new);
                     let state = cx.new(|cx| {
                         SelectState::new(SearchableVec::new(items), selected, window, cx)
@@ -1313,18 +1696,11 @@ impl GuiWindow {
                         window,
                         move |this,
                               _state,
-                              event: &SelectEvent<SearchableVec<String>>,
+                              event: &SelectEvent<SearchableVec<Choice>>,
                               window,
                               cx| {
-                            let SelectEvent::Confirm(choice) = event;
-                            let widget = this.session.widget(&wid).cloned();
-                            let index = match (choice, widget) {
-                                (Some(text), Some(w)) => {
-                                    this.item_texts(&w).iter().position(|t| t == text)
-                                }
-                                _ => None,
-                            };
-                            this.dispatch(Event::Highlight(wid.clone(), index), window, cx);
+                            let SelectEvent::Confirm(index) = event;
+                            this.dispatch(Event::Highlight(wid.clone(), *index), window, cx);
                         },
                     ));
                     Control::Select(state)
@@ -1364,13 +1740,78 @@ impl GuiWindow {
                     ));
                     Control::Slider(state)
                 }
+                Kind::Number(opts) => {
+                    let state = self.number_input(&id, opts, window, cx);
+                    Control::Input(state)
+                }
+                Kind::Date(opts) => {
+                    let day = opts.value.as_ref().and_then(civil_day);
+                    let state = cx.new(|cx| {
+                        let mut state = DatePickerState::new(window, cx).date_format("%Y-%m-%d");
+                        if let Some(day) = day {
+                            state.set_date(day, window, cx);
+                        }
+                        state
+                    });
+                    let wid = id.clone();
+                    self._subscriptions.push(cx.subscribe_in(
+                        &state,
+                        window,
+                        move |this, _state, event: &DatePickerEvent, window, cx| {
+                            let DatePickerEvent::Change(picked) = event;
+                            let value = picked
+                                .start()
+                                .and_then(|d| {
+                                    let d = d.date();
+                                    pickers::local_midnight(
+                                        i32::from(d.year()),
+                                        d.month().unsigned_abs().into(),
+                                        d.day().unsigned_abs().into(),
+                                    )
+                                })
+                                .unwrap_or_else(|| Value::nothing(Span::unknown()));
+                            this.dispatch(Event::Change(wid.clone(), value), window, cx);
+                        },
+                    ));
+                    Control::Date(state)
+                }
+                Kind::Color(opts) => {
+                    let color = opts.value.as_deref().and_then(style::hex_color);
+                    let state = cx.new(|cx| {
+                        let state = ColorPickerState::new(window, cx);
+                        match color {
+                            Some(color) => state.default_value(color),
+                            None => state,
+                        }
+                    });
+                    let wid = id.clone();
+                    self._subscriptions.push(cx.subscribe_in(
+                        &state,
+                        window,
+                        move |this, state, event: &ColorPickerEvent, window, cx| {
+                            let ColorPickerEvent::Change(picked) = event;
+                            if let Some(color) = picked.and_then(style::repicked) {
+                                state.update(cx, |s, cx| s.set_value(color, window, cx));
+                            }
+                            let span = Span::unknown();
+                            let value = picked.map(style::hex_of).map_or_else(
+                                || Value::nothing(span),
+                                |hex| Value::string(hex, span),
+                            );
+                            this.dispatch(Event::Change(wid.clone(), value), window, cx);
+                        },
+                    ));
+                    Control::Color(state)
+                }
                 Kind::Table(opts) => {
                     let on_check = self.on_check(&id, cx);
+                    let on_sort = self.on_sort(&id, cx);
                     let multi = opts.multi;
                     let colors = self.session.file_colors().cloned();
                     let types = self.session.type_colors().clone();
                     let state = cx.new(|cx| {
-                        let rows = RowsDelegate::new(multi, Some(on_check), colors, types);
+                        let mut rows = RowsDelegate::new(multi, Some(on_check), colors, types);
+                        rows.on_sort = Some(on_sort);
                         TableState::new(rows, window, cx)
                             .col_movable(false)
                             .col_selectable(false)
@@ -1400,7 +1841,9 @@ impl GuiWindow {
                                 TableEvent::DoubleClickedRow(ix) => {
                                     let s = source(*ix, cx);
                                     this.dispatch(Event::Highlight(wid.clone(), s), window, cx);
-                                    this.dispatch(Event::Submit(wid.clone()), window, cx);
+                                    if this.row_clicks >= 2 {
+                                        this.dispatch(Event::Submit(wid.clone()), window, cx);
+                                    }
                                 }
                                 // Only a drag or a double-click on a column
                                 // edge sends this.
@@ -1421,9 +1864,10 @@ impl GuiWindow {
                     let on_check = self.on_check(&id, cx);
                     let multi = opts.multi;
                     let colors = self.session.file_colors().cloned();
+                    let types = self.session.type_colors().clone();
                     let state = cx.new(|cx| {
                         ListState::new(
-                            ItemsDelegate::new(multi, Some(on_check), colors),
+                            ItemsDelegate::new(multi, Some(on_check), colors, types),
                             window,
                             cx,
                         )
@@ -1449,7 +1893,7 @@ impl GuiWindow {
                                     let s = source(ix, cx);
                                     this.dispatch(Event::Highlight(wid.clone(), s), window, cx);
                                     let enter = std::mem::take(&mut this.list_enter);
-                                    if enter || this.list_clicks >= 2 {
+                                    if enter || this.row_clicks >= 2 {
                                         this.dispatch(Event::Submit(wid.clone()), window, cx);
                                     }
                                 }
@@ -1529,15 +1973,79 @@ impl GuiWindow {
         let weak = cx.weak_entity();
         let id = id.to_string();
         std::rc::Rc::new(
-            move |source: usize, on: bool, window: &mut Window, cx: &mut App| {
+            move |source: usize, _drawn_on: bool, window: &mut Window, cx: &mut App| {
                 let _ = weak.update(cx, |this, cx| {
-                    // A quick tick and untick is a double-click to the list
-                    // under the box; it must not submit.
-                    this.list_clicks = 0;
-                    this.dispatch(Event::Check(id.clone(), source, on), window, cx)
+                    // A quick tick and untick is a double-click to the table
+                    // or list under the box; it must not submit.
+                    this.row_clicks = 0;
+                    // The box doesn't take focus when pressed; its table or
+                    // list does, so keys go there next.
+                    this.focus_widget(&id, window, cx);
+                    this.toggle_check(&id, source, window, cx);
                 });
             },
         )
+    }
+
+    /// Tick row `source` of a `--multi` table or list, or untick it. The
+    /// session's ticks decide which, not the box as last drawn: a second
+    /// click can come before the box is drawn again.
+    fn toggle_check(
+        &mut self,
+        id: &str,
+        source: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let on = !self.session.selection(id).checked.contains(&source);
+        self.dispatch(Event::Check(id.to_string(), source, on), window, cx);
+    }
+
+    /// Space on a focused `--multi` table or list ticks its highlighted
+    /// row, unless a bind takes Space.
+    ///
+    /// # Returns
+    ///
+    /// Whether the key ticked a row, so it goes no further.
+    fn tick_on_space(
+        &mut self,
+        id: &str,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let key = &event.keystroke;
+        if key.key != "space" || key.modifiers.modified() {
+            return false;
+        }
+        let multi = match self.session.widget(id).map(|w| &w.kind) {
+            Some(Kind::Table(o)) => o.multi,
+            Some(Kind::List(o)) => o.multi,
+            _ => false,
+        };
+        let bound = self.chords.iter().any(|(k, _)| key.should_match(k));
+        let Some(row) = self
+            .session
+            .selection(id)
+            .highlight
+            .filter(|_| multi && !bound)
+        else {
+            return false;
+        };
+        self.toggle_check(id, row, window, cx);
+        true
+    }
+
+    /// What a table's header does when it is sorted: tell the session,
+    /// which sorts the rows the table shows.
+    fn on_sort(&self, id: &str, cx: &mut Context<Self>) -> OnSort {
+        let weak = cx.weak_entity();
+        let id = id.to_string();
+        std::rc::Rc::new(move |sort, window: &mut Window, cx: &mut App| {
+            let _ = weak.update(cx, |this, cx| {
+                this.dispatch(Event::Sort(id.clone(), sort), window, cx)
+            });
+        })
     }
 
     /// The text each item of a select or radio shows.
@@ -1585,13 +2093,26 @@ impl GuiWindow {
                     state.update(cx, |s, cx| s.set_value(text_value.clone(), window, cx));
                 }
                 Control::Select(state) => {
-                    let items = self.item_texts(&widget);
+                    let items = Choice::all(self.item_texts(&widget));
                     let selected = selection.highlight.map(IndexPath::new);
                     state.update(cx, |s, cx| {
                         if rows_changed {
                             s.set_items(SearchableVec::new(items), window, cx);
                         }
                         s.set_selected_index(selected, window, cx);
+                    });
+                }
+                Control::Date(state) if value_changed => {
+                    let day = self.session.value(&id).and_then(civil_day);
+                    state.update(cx, |s, cx| {
+                        s.set_date(CalendarDate::Single(day), window, cx)
+                    });
+                }
+                Control::Color(state) if value_changed => {
+                    let color = style::hex_color(&text_value);
+                    state.update(cx, |s, cx| match color {
+                        Some(color) => s.set_value(color, window, cx),
+                        None => s.clear_value(window, cx),
                     });
                 }
                 Control::Slider(state) if value_changed => {
@@ -1613,8 +2134,10 @@ impl GuiWindow {
                     };
                     let path_columns = self.session.path_columns(&id);
                     let config = &self.session.config;
+                    let sort = self.session.sort(&id).cloned();
                     state.update(cx, |t, cx| {
                         let d = t.delegate_mut();
+                        d.set_sort(sort);
                         if let (Some(all), Some(visible)) = (&rows, &visible) {
                             d.load(
                                 Rows::new(all, visible, path_columns),
@@ -1625,6 +2148,8 @@ impl GuiWindow {
                         }
                         d.checked = selection.checked.clone();
                         t.refresh(cx);
+                        // The check boxes are drawn from `checked`.
+                        cx.notify();
                         let position = selection
                             .highlight
                             .and_then(|h| t.delegate().position_of(h));
@@ -1673,7 +2198,7 @@ impl GuiWindow {
                     ..
                 }) if rows_changed => {
                     width.set(None);
-                    let nodes = self.session.tree(&id);
+                    let tree::Filtered { nodes, open } = self.session.tree(&id);
                     if let TreeColors::Values(values) = colors {
                         let types = self.session.type_colors();
                         let mut values = values.borrow_mut();
@@ -1688,8 +2213,12 @@ impl GuiWindow {
                             stack.extend(&node.children);
                         }
                     }
-                    let expand = nodes.len() == 1;
-                    let items: Vec<TreeItem> = nodes.iter().map(|n| tree_item(n, expand)).collect();
+                    let open: HashSet<&str> = open.iter().map(String::as_str).collect();
+                    let lone_root = nodes.len() == 1;
+                    let items: Vec<TreeItem> = nodes
+                        .iter()
+                        .map(|n| tree_item(n, lone_root, &open))
+                        .collect();
                     let path = selection.path.clone();
                     state.update(cx, |t, cx| {
                         t.set_items(items, cx);
@@ -1892,13 +2421,14 @@ impl GuiWindow {
                 if opts.muted {
                     el = el.text_color(theme.muted_foreground);
                 }
-                if let Some(c) = opts.color.as_deref().and_then(|c| style::color(c, &theme)) {
+                if let Some(c) = w.color.map(|c| style::color(c, &theme)) {
                     el = el.text_color(c);
                 }
                 el.into_any_element()
             }
             Kind::Markdown { .. } => match self.controls.get(&id).map(|s| &s.control) {
                 Some(Control::Markdown(state)) => div()
+                    .on_any_mouse_down(cx.listener(Self::press_text))
                     .size_full()
                     .child(
                         TextView::new(state)
@@ -1938,9 +2468,13 @@ impl GuiWindow {
                     .w_full()
                     .gap_3()
                     .when_some(label.clone(), |d, l| d.child(l))
-                    .child(div().flex_1().child(
-                        Progress::new(SharedString::from(id)).value((fraction * 100.0) as f32),
-                    ))
+                    .child(
+                        div().flex_1().child(
+                            Progress::new(SharedString::from(id))
+                                .value((fraction * 100.0) as f32)
+                                .when_some(w.color, |p, c| p.color(style::color(c, &theme))),
+                        ),
+                    )
                     .child(
                         div()
                             .text_color(theme.muted_foreground)
@@ -1963,7 +2497,11 @@ impl GuiWindow {
                 let pending = self.session.resolved(&id).is_some_and(|r| r.pending);
                 let painted = self.paint_preview(&id, cx);
                 self.scroll_preview(&id, painted.line_count());
-                self.text_pane(&id, &painted, *line_numbers, pending, &theme)
+                div()
+                    .size_full()
+                    .on_any_mouse_down(cx.listener(Self::press_text))
+                    .child(self.text_pane(&id, &painted, *line_numbers, pending, &theme))
+                    .into_any_element()
             }
             Kind::Log { .. } => {
                 let rows = self.session.rows(&id);
@@ -1996,7 +2534,10 @@ impl GuiWindow {
                     )
                     .into_any_element()
             }
-            Kind::Chart(opts) => self.render_chart(&id, opts, &theme),
+            Kind::Chart(opts) => {
+                let color = w.color.map(|c| style::color(c, &theme));
+                self.render_chart(&id, opts, color, &theme)
+            }
             Kind::Button { label, variant } => {
                 let label = match self.session.value(&id) {
                     Some(Value::String { val, .. }) => val.clone(),
@@ -2009,12 +2550,24 @@ impl GuiWindow {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.dispatch(Event::Click(wid.clone()), window, cx)
                     }));
-                button = match variant {
-                    Variant::Default => button,
-                    Variant::Primary => button.primary(),
-                    Variant::Danger => button.danger(),
-                    Variant::Ghost => button.ghost(),
-                    Variant::Outline => button.outline(),
+                button = match (w.color, variant) {
+                    // A tint, as the danger button has: the color at a fifth
+                    // behind text in it, and stronger under the pointer.
+                    (Some(c), _) => {
+                        let c = style::color(c, &theme);
+                        button.custom(
+                            ButtonCustomVariant::new(cx)
+                                .color(c)
+                                .foreground(c)
+                                .hover(c.opacity(0.3))
+                                .active(c.opacity(0.4)),
+                        )
+                    }
+                    (None, Variant::Default) => button,
+                    (None, Variant::Primary) => button.primary(),
+                    (None, Variant::Danger) => button.danger(),
+                    (None, Variant::Ghost) => button.ghost(),
+                    (None, Variant::Outline) => button.outline(),
                 };
                 button.into_any_element()
             }
@@ -2062,6 +2615,7 @@ impl GuiWindow {
                         .label(label.clone())
                         .checked(checked)
                         .disabled(w.disabled)
+                        .when_some(w.color, |s, c| s.color(style::color(c, &theme)))
                         .on_click(on_click)
                         .into_any_element()
                 }
@@ -2089,6 +2643,26 @@ impl GuiWindow {
                     .placeholder(opts.placeholder.clone().unwrap_or_else(|| "Select…".into()))
                     .disabled(w.disabled)
                     .into_any_element(),
+                _ => div().into_any_element(),
+            },
+            Kind::Number(_) => match self.controls.get(&id).map(|s| &s.control) {
+                Some(Control::Input(state)) => NumberInput::new(state)
+                    .disabled(w.disabled)
+                    .into_any_element(),
+                _ => div().into_any_element(),
+            },
+            Kind::Date(opts) => match self.controls.get(&id).map(|s| &s.control) {
+                Some(Control::Date(state)) => DatePicker::new(state)
+                    .placeholder(opts.placeholder.clone().unwrap_or_default())
+                    .disabled(w.disabled)
+                    .into_any_element(),
+                _ => div().into_any_element(),
+            },
+            Kind::Color(_) => match self.controls.get(&id).map(|s| &s.control) {
+                Some(Control::Color(state)) if w.disabled => {
+                    disabled_color(state.read(cx).value(), &theme)
+                }
+                Some(Control::Color(state)) => ColorSelect::new(state).into_any_element(),
                 _ => div().into_any_element(),
             },
             Kind::Slider(_) => match self.controls.get(&id).map(|s| &s.control) {
@@ -2123,10 +2697,15 @@ impl GuiWindow {
                             cx.stop_propagation();
                             this.escape(window, cx);
                         }))
+                        .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, _, _| {
+                            this.row_clicks = ev.click_count;
+                        }))
                         .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
                             if ev.keystroke.key == "enter" && !ev.keystroke.modifiers.modified() {
                                 cx.stop_propagation();
                                 this.dispatch(Event::Submit(wid.clone()), window, cx);
+                            } else if this.tick_on_space(&wid, ev, window, cx) {
+                                cx.stop_propagation();
                             }
                         }))
                         .size_full()
@@ -2155,28 +2734,36 @@ impl GuiWindow {
                 _ => div().into_any_element(),
             },
             Kind::List(_) => match self.controls.get(&id).map(|s| &s.control) {
-                Some(Control::List(state)) => div()
-                    // Each input resets the other's mark: the list can swallow
-                    // an Enter without confirming (nothing selected), and that
-                    // must not turn the next single click into a submit.
-                    .capture_action(cx.listener(|this, _: &Confirm, _, _| {
-                        this.list_enter = true;
-                        this.list_clicks = 0;
-                    }))
-                    .capture_action(cx.listener(|this, _: &Cancel, window, cx| {
-                        cx.stop_propagation();
-                        this.escape(window, cx);
-                    }))
-                    .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, _, _| {
-                        this.list_enter = false;
-                        this.list_clicks = ev.click_count;
-                    }))
-                    .size_full()
-                    .border_1()
-                    .border_color(theme.border)
-                    .rounded(theme.radius)
-                    .child(List::new(state))
-                    .into_any_element(),
+                Some(Control::List(state)) => {
+                    let wid = id.clone();
+                    div()
+                        .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+                            if this.tick_on_space(&wid, ev, window, cx) {
+                                cx.stop_propagation();
+                            }
+                        }))
+                        // Each input resets the other's mark: the list can swallow
+                        // an Enter without confirming (nothing selected), and that
+                        // must not turn the next single click into a submit.
+                        .capture_action(cx.listener(|this, _: &Confirm, _, _| {
+                            this.list_enter = true;
+                            this.row_clicks = 0;
+                        }))
+                        .capture_action(cx.listener(|this, _: &Cancel, window, cx| {
+                            cx.stop_propagation();
+                            this.escape(window, cx);
+                        }))
+                        .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, _, _| {
+                            this.list_enter = false;
+                            this.row_clicks = ev.click_count;
+                        }))
+                        .size_full()
+                        .border_1()
+                        .border_color(theme.border)
+                        .rounded(theme.radius)
+                        .child(List::new(state))
+                        .into_any_element()
+                }
                 _ => div().into_any_element(),
             },
             Kind::Tree(opts) => match self.controls.get(&id).map(|s| &s.control) {
@@ -2266,14 +2853,18 @@ impl GuiWindow {
         }
     }
 
+    /// How many panels are docked to the right of the GUI: a hook's and
+    /// the inspector.
+    fn docked_panels(&self) -> usize {
+        usize::from(self.session.panel().is_some()) + usize::from(self.inspector.is_some())
+    }
+
     /// The window's width less the panels docked to the right of the GUI.
     fn gui_width(&self, window: &Window) -> f32 {
-        let docked = [self.session.panel().is_some(), self.inspector.is_some()]
-            .into_iter()
-            .filter(|open| *open)
-            .count();
+        let docked = self.docked_panels();
         // `as f32` converts the count; it is never more than 2.
-        f32::from(window.viewport_size().width) - docked as f32 * f32::from(docked_width(window))
+        f32::from(window.viewport_size().width)
+            - docked as f32 * f32::from(docked_width(window, docked))
     }
 
     fn render_split(
@@ -2645,10 +3236,13 @@ impl GuiWindow {
             .into_any_element()
     }
 
+    /// A chart of `id`'s rows, its bars, line or area in `color` or the
+    /// theme's first chart color.
     fn render_chart(
         &self,
         id: &str,
         opts: &crate::model::widget::ChartOptions,
+        color: Option<gpui::Hsla>,
         theme: &gpui::component::Theme,
     ) -> AnyElement {
         let rows = self.session.rows(id);
@@ -2691,6 +3285,7 @@ impl GuiWindow {
                 .appear(false)
                 .band(|p: &Point| p.label.clone())
                 .value(|p: &Point| p.value)
+                .when_some(color, |chart, c| chart.fill(move |_, _, _, _| c))
                 .into_any_element(),
             ChartKind::Line => LineChart::new(points)
                 .id(chart_id)
@@ -2698,14 +3293,15 @@ impl GuiWindow {
                 .x(|p: &Point| p.label.clone())
                 .y(|p: &Point| p.value)
                 .dot()
+                .when_some(color, LineChart::stroke)
                 .into_any_element(),
             ChartKind::Area => AreaChart::new(points)
                 .id(chart_id)
                 .appear(false)
                 .x(|p: &Point| p.label.clone())
                 .y(|p: &Point| p.value)
-                .stroke(theme.chart_1)
-                .fill(theme.chart_1.opacity(0.3))
+                .stroke(color.unwrap_or(theme.chart_1))
+                .fill(color.unwrap_or(theme.chart_1).opacity(0.3))
                 .into_any_element(),
             ChartKind::Pie => {
                 let palette = [
@@ -2784,35 +3380,54 @@ impl GuiWindow {
                 continue;
             };
             let mut group = h_flex().gap_1();
+            let recorder = self.part_recorder(&menu.id);
             for (i, item) in items.iter().enumerate() {
                 let button_id = SharedString::from(format!("{}-{i}", menu.id));
                 let label = item.name.clone();
+                let entry =
+                    controls::part(div(), recorder.as_ref(), || format!("menu {}", item.name));
                 if item.items.is_empty() {
                     let view = view.clone();
                     let menu_id = menu.id.clone();
                     group = group.child(
-                        Button::new(button_id)
-                            .ghost()
-                            .small()
-                            .label(label)
-                            .on_click(move |_, window, cx| {
-                                let _ = view.update(cx, |this, cx| {
-                                    this.dispatch(Event::Menu(menu_id.clone(), vec![i]), window, cx)
-                                });
-                            }),
+                        entry.child(
+                            Button::new(button_id)
+                                .ghost()
+                                .small()
+                                .label(label)
+                                .on_click(move |_, window, cx| {
+                                    let _ = view.update(cx, |this, cx| {
+                                        this.dispatch(
+                                            Event::Menu(menu_id.clone(), vec![i]),
+                                            window,
+                                            cx,
+                                        )
+                                    });
+                                }),
+                        ),
                     );
                 } else {
                     let view = view.clone();
                     let menu_id = menu.id.clone();
                     let entries = item.items.clone();
                     group = group.child(
-                        Button::new(button_id)
-                            .ghost()
-                            .small()
-                            .label(label)
-                            .dropdown_menu(move |popup, window, cx| {
-                                build_menu(popup, &entries, &menu_id, vec![i], &view, window, cx)
-                            }),
+                        entry.child(
+                            Button::new(button_id)
+                                .ghost()
+                                .small()
+                                .label(label)
+                                .dropdown_menu(move |popup, window, cx| {
+                                    build_menu(
+                                        popup,
+                                        &entries,
+                                        &menu_id,
+                                        vec![i],
+                                        &view,
+                                        window,
+                                        cx,
+                                    )
+                                }),
+                        ),
                     );
                 }
             }
@@ -2823,6 +3438,18 @@ impl GuiWindow {
 
     /// The status bar: `--status` labels, and the settings button at the
     /// right unless it is hidden.
+    /// Whether the window draws a status bar along its bottom: there's a
+    /// `--status` label or the settings button.
+    fn has_status_bar(&self) -> bool {
+        self.settings_button
+            || self
+                .session
+                .app
+                .iter()
+                .into_iter()
+                .any(|w| matches!(&w.kind, Kind::Label(o) if o.placement == LabelPlacement::Status))
+    }
+
     fn render_status_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let texts: Vec<(String, String)> = self
             .session
@@ -2880,6 +3507,7 @@ impl Render for GuiWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_controls(window, cx);
         self.begin_inspector_frame();
+        self.sync_part_recorders(cx);
         self.prepare_inspector();
         let theme = cx.theme().clone();
         let roots: Vec<Widget> = self.session.app.widgets.clone();
@@ -2907,7 +3535,11 @@ impl Render for GuiWindow {
             .size_full()
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus)
+            .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, _| {
+                this.text_pressed = false;
+            }))
             .on_key_down(cx.listener(Self::on_key))
+            .capture_key_down(cx.listener(Self::hold_key))
             .when(self.inspector.is_some(), |d| {
                 d.capture_key_down(cx.listener(Self::inspect_key))
             })
@@ -2940,10 +3572,23 @@ fn chart_number(v: &Value) -> Option<f64> {
     }
 }
 
-fn tree_item(node: &TreeNode, expanded: bool) -> TreeItem {
+/// A tree row for `node` and its children. It starts open when `expanded`
+/// says so or a search opened it to show a match (`open`).
+fn tree_item(node: &TreeNode, expanded: bool, open: &HashSet<&str>) -> TreeItem {
     TreeItem::new(node.path.clone(), node.label.clone())
-        .children(node.children.iter().map(|c| tree_item(c, false)))
-        .expanded(expanded)
+        .children(node.children.iter().map(|c| tree_item(c, false, open)))
+        .expanded(expanded || open.contains(node.path.as_str()))
+}
+
+/// The day a date value names, as the date picker takes it.
+fn civil_day(value: &Value) -> Option<jiff::civil::Date> {
+    let (year, month, day) = pickers::day_of(value)?;
+    jiff::civil::Date::new(
+        i16::try_from(year).ok()?,
+        i8::try_from(month).ok()?,
+        i8::try_from(day).ok()?,
+    )
+    .ok()
 }
 
 fn form_label(w: &Widget) -> Option<String> {
@@ -2951,8 +3596,43 @@ fn form_label(w: &Widget) -> Option<String> {
         Kind::TextBox(o) => o.label.clone(),
         Kind::Select(o) | Kind::Radio(o) | Kind::List(o) => o.label.clone(),
         Kind::Slider(o) => o.label.clone(),
+        Kind::Number(o) => o.label.clone(),
+        Kind::Date(o) => o.label.clone(),
+        Kind::Color(o) => o.label.clone(),
         _ => None,
     }
+}
+
+/// A disabled `gui color`: its field drawn dimmed, with no focus and no
+/// popup. gpui-component's color select has no disabled state, and Tab and
+/// Enter would open it.
+fn disabled_color(value: Option<Hsla>, theme: &Theme) -> AnyElement {
+    let swatch = div()
+        .flex_shrink_0()
+        .size_4()
+        .border_1()
+        .border_color(theme.input)
+        .rounded(theme.radius / 2.)
+        .when_some(value, |d, color| d.bg(color));
+    let text = match value {
+        Some(color) => div().child(gpui::component::Colorize::to_hex(&color)),
+        None => div().text_color(theme.muted_foreground),
+    };
+    h_flex()
+        .w_full()
+        .h_8()
+        .px_3()
+        .gap_2()
+        .bg(theme.background)
+        .border_1()
+        .border_color(theme.input)
+        .rounded(theme.radius)
+        .text_sm()
+        .opacity(0.5)
+        .child(swatch)
+        .child(text.flex_1())
+        .child(gpui::component::Icon::new(IconName::ChevronDown).text_color(theme.muted_foreground))
+        .into_any_element()
 }
 
 fn muted_text(text: &str, theme: &gpui::component::Theme) -> AnyElement {
@@ -3078,12 +3758,14 @@ fn settings_panel(view: &Entity<GuiWindow>, cx: &App) -> AnyElement {
     let note = if this.settings.saved.is_some() {
         format!(
             "Saved for new windows too, all but the refresh switch. {SETTINGS_KEYS} opens the \
-             settings with the button hidden, and F12 opens the inspector."
+             settings with the button hidden, and {} opens the inspector.",
+            this.inspector_key_text(cx)
         )
     } else {
         format!(
             "These last until the window closes. {SETTINGS_KEYS} opens the settings with the \
-             button hidden, and F12 opens the inspector."
+             button hidden, and {} opens the inspector.",
+            this.inspector_key_text(cx)
         )
     };
     v_flex()
@@ -3181,19 +3863,44 @@ fn build_menu(
         }
         let mut item_path = path.clone();
         item_path.push(i);
-        let label = match &item.key {
-            Some(k) => format!("{}    {k}", item.name),
-            None => item.name.clone(),
-        };
+        // A key the platform can name is drawn as it names it (`⌘H` on a
+        // Mac, `Ctrl+H` elsewhere), at the right like an action's key.
+        let os = cx.platform_info().os;
+        let shortcut = item
+            .key
+            .as_deref()
+            .and_then(|k| Keystroke::parse_with_os(&normalize_chord(k), os).ok());
         if item.items.is_empty() {
             let view = view.clone();
             let menu_id = menu_id.to_string();
-            menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+            let name = SharedString::from(item.name.clone());
+            let entry = match shortcut {
+                Some(stroke) => PopupMenuItem::element(move |_, cx| {
+                    h_flex()
+                        .w_full()
+                        .gap_4()
+                        .justify_between()
+                        .child(name.clone())
+                        .child(
+                            Kbd::new(stroke.clone())
+                                .p_0()
+                                .border_0()
+                                .bg(gpui::transparent_white())
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                }),
+                None => PopupMenuItem::new(name),
+            };
+            menu = menu.item(entry.on_click(move |_, window, cx| {
                 let _ = view.update(cx, |this, cx| {
                     this.dispatch(Event::Menu(menu_id.clone(), item_path.clone()), window, cx)
                 });
             }));
         } else {
+            let label = match &shortcut {
+                Some(stroke) => format!("{}    {}", item.name, Kbd::format(stroke)),
+                None => item.name.clone(),
+            };
             let view = view.clone();
             let menu_id = menu_id.to_string();
             let sub = item.items.clone();

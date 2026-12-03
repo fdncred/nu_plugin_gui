@@ -8,6 +8,10 @@
 //! A read can end in the middle of a sequence, so the parser keeps what it
 //! hasn't finished. A lone `ESC` is ambiguous until more bytes arrive or the
 //! reader gives up waiting and calls [`Parser::flush`].
+//!
+//! In terminals with the kitty keyboard protocol, keys with Ctrl, Alt or Cmd
+//! held, and Escape, come as `ESC [ code ; mods u` instead, with Cmd among
+//! the modifiers.
 
 /// Modifier keys held during an event.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -15,6 +19,9 @@ pub struct Mods {
     pub shift: bool,
     pub alt: bool,
     pub ctrl: bool,
+    /// Cmd on macOS, the Windows or Super key elsewhere. Only the kitty
+    /// keyboard protocol reports it.
+    pub platform: bool,
 }
 
 /// A key press, with GPUI's names for keys: `enter`, `up`, `pageup`, `a`.
@@ -85,6 +92,9 @@ pub struct Parser {
     pending: Vec<u8>,
     /// Inside a bracketed paste: the text so far.
     paste: Option<Vec<u8>>,
+    /// The kitty keyboard protocol is on, so a modifier's 8 is Cmd, not
+    /// xterm's Meta.
+    kitty_keys: bool,
 }
 
 /// What one step of parsing found at the start of the pending bytes.
@@ -100,6 +110,15 @@ enum Step {
 }
 
 impl Parser {
+    /// A parser for a terminal with the kitty keyboard protocol on, when
+    /// `kitty_keys`, or off.
+    pub fn new(kitty_keys: bool) -> Parser {
+        Parser {
+            kitty_keys,
+            ..Parser::default()
+        }
+    }
+
     /// Parse `bytes` along with anything left from earlier reads.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<TermEvent> {
         let mut events = Vec::new();
@@ -123,7 +142,7 @@ impl Parser {
             self.pending.append(&mut input);
             let mut at = 0;
             while at < self.pending.len() {
-                match step(&self.pending[at..]) {
+                match step(&self.pending[at..], self.kitty_keys) {
                     Step::Event(event, used) => {
                         events.push(event);
                         at += used;
@@ -185,12 +204,12 @@ fn special(name: &str, mods: Mods) -> Key {
     }
 }
 
-fn step(bytes: &[u8]) -> Step {
+fn step(bytes: &[u8], kitty_keys: bool) -> Step {
     let Some(&first) = bytes.first() else {
         return Step::Incomplete;
     };
     match first {
-        0x1b => escape(bytes),
+        0x1b => escape(bytes, kitty_keys),
         0x03 => Step::Event(TermEvent::Interrupt, 1),
         _ => match plain(bytes) {
             Some((key, used)) => Step::Event(TermEvent::Key(key), used),
@@ -283,12 +302,12 @@ fn utf8_incomplete(bytes: &[u8]) -> bool {
         .is_some_and(|len| bytes.len() < len && bytes[1..].iter().all(|b| b & 0xc0 == 0x80))
 }
 
-fn escape(bytes: &[u8]) -> Step {
+fn escape(bytes: &[u8], kitty_keys: bool) -> Step {
     let Some(&second) = bytes.get(1) else {
         return Step::Incomplete;
     };
     match second {
-        b'[' => csi(bytes),
+        b'[' => csi(bytes, kitty_keys),
         b'O' => ss3(bytes),
         // OSC, DCS, APC, PM and SOS: terminal replies, such as a kitty
         // graphics acknowledgement. They end with ST or, for OSC, BEL.
@@ -348,7 +367,7 @@ fn final_key(last: u8, mods: Mods) -> Option<Key> {
     Some(special(name, mods))
 }
 
-fn csi(bytes: &[u8]) -> Step {
+fn csi(bytes: &[u8], kitty_keys: bool) -> Step {
     // Parameters and intermediates, then one final byte in 0x40..=0x7e.
     let body = &bytes[2..];
     let Some(end) = body.iter().position(|b| (0x40..=0x7e).contains(b)) else {
@@ -367,12 +386,17 @@ fn csi(bytes: &[u8]) -> Step {
             None => Step::Skip(used),
         };
     }
+    // A parameter's sub-parameters follow a `:`, such as the kitty keyboard
+    // protocol's shifted key; only the first counts.
     let numbers: Vec<u32> = std::str::from_utf8(params)
         .unwrap_or("")
         .split(';')
-        .map(|p| p.parse().unwrap_or(0))
+        .map(|p| p.split(':').next().unwrap_or("").parse().unwrap_or(0))
         .collect();
-    let mods = numbers.get(1).map(|m| xterm_mods(*m)).unwrap_or_default();
+    let mods = numbers
+        .get(1)
+        .map(|m| key_mods(*m, kitty_keys))
+        .unwrap_or_default();
     if params.is_empty() && (last == b'I' || last == b'O') {
         return Step::Event(TermEvent::Focus(last == b'I'), used);
     }
@@ -388,6 +412,18 @@ fn csi(bytes: &[u8]) -> Step {
             },
         )),
         b'~' => tilde_key(numbers.first().copied().unwrap_or(0), mods),
+        b'u' => {
+            let code = numbers.first().copied().unwrap_or(0);
+            // Ctrl-C closes the GUI, as the byte it is without the protocol does.
+            let ctrl_only = Mods {
+                ctrl: true,
+                ..Mods::default()
+            };
+            if code == u32::from(b'c') && mods == ctrl_only {
+                return Step::Event(TermEvent::Interrupt, used);
+            }
+            kitty_key(code, mods)
+        }
         _ => final_key(last, mods),
     };
     match key {
@@ -396,14 +432,73 @@ fn csi(bytes: &[u8]) -> Step {
     }
 }
 
-/// xterm's modifier parameter: 1 plus Shift 1, Alt 2, Ctrl 4, Meta 8.
-fn xterm_mods(param: u32) -> Mods {
+/// A key's modifier parameter: 1 plus Shift 1, Alt 2, Ctrl 4, and 8, which
+/// is xterm's Meta, read as Alt, or Cmd under the kitty keyboard protocol.
+/// The protocol's Hyper, Meta, Caps Lock and Num Lock are left out.
+fn key_mods(param: u32, kitty_keys: bool) -> Mods {
     let bits = param.saturating_sub(1);
+    let eight = bits & 8 != 0;
     Mods {
         shift: bits & 1 != 0,
-        alt: bits & (2 | 8) != 0,
+        alt: bits & 2 != 0 || (eight && !kitty_keys),
         ctrl: bits & 4 != 0,
+        platform: eight && kitty_keys,
     }
+}
+
+/// The key a kitty keyboard protocol `CSI code ; mods u` names. `code` is
+/// the key's Unicode code point, lowercase for letters, or a number the
+/// protocol gives keys that type no text, such as the keypad's.
+fn kitty_key(code: u32, mods: Mods) -> Option<Key> {
+    let name = match code {
+        27 => "escape",
+        13 | 57414 => "enter",
+        9 => "tab",
+        8 | 127 => "backspace",
+        32 => "space",
+        57417 => "left",
+        57418 => "right",
+        57419 => "up",
+        57420 => "down",
+        57421 => "pageup",
+        57422 => "pagedown",
+        57423 => "home",
+        57424 => "end",
+        57425 => "insert",
+        57426 => "delete",
+        _ => {
+            let ch = match code {
+                57399..=57408 => char::from_digit(code - 57399, 10),
+                57409 => Some('.'),
+                57410 => Some('/'),
+                57411 => Some('*'),
+                57412 => Some('-'),
+                57413 => Some('+'),
+                57415 => Some('='),
+                // The protocol numbers other keys, such as F13 and the
+                // modifier keys, in the private use area.
+                _ => char::from_u32(code)
+                    .filter(|ch| !ch.is_control() && !('\u{e000}'..='\u{f8ff}').contains(ch)),
+            }?;
+            // Terminals send a key with at most Shift held as text, but
+            // `kitty @ send-key` sends it this way. Only a letter's shifted
+            // text is known without the protocol's alternate keys.
+            let types = !(mods.ctrl || mods.alt || mods.platform);
+            let text = (types && (!mods.shift || ch.is_alphabetic())).then(|| {
+                if mods.shift {
+                    ch.to_uppercase().collect()
+                } else {
+                    ch.to_string()
+                }
+            });
+            return Some(Key {
+                name: ch.to_string(),
+                text,
+                mods,
+            });
+        }
+    };
+    Some(special(name, mods))
 }
 
 fn tilde_key(code: u32, mods: Mods) -> Option<Key> {
@@ -439,6 +534,7 @@ fn sgr_mouse(params: &[u8], release: bool) -> Option<Mouse> {
         shift: code & 4 != 0,
         alt: code & 8 != 0,
         ctrl: code & 16 != 0,
+        platform: false,
     };
     let button = match code & 3 {
         0 => Some(Button::Left),
@@ -650,6 +746,67 @@ mod tests {
                 key("b", Some("b"), Mods::default()),
             ]
         );
+    }
+
+    #[test]
+    fn kitty_keys_carry_cmd_and_escape() {
+        let mut p = Parser::new(true);
+        let cmd = Mods {
+            platform: true,
+            ..Mods::default()
+        };
+        let alt = Mods {
+            alt: true,
+            ..Mods::default()
+        };
+        let shift = Mods {
+            shift: true,
+            ..Mods::default()
+        };
+        let events = p.feed(
+            b"\x1b[115;9u\x1b[27u\x1b[97;3u\x1b[13;2u\x1b[1;9A\x1b[105;5u\x1b[97:65;6u\x1b[57419u\x1b[57376u\x1b[99;5u",
+        );
+        assert_eq!(
+            events,
+            vec![
+                key("s", None, cmd),
+                key("escape", None, Mods::default()),
+                key("a", None, alt),
+                key("enter", None, shift),
+                key("up", None, cmd),
+                key("i", None, ctrl()),
+                key(
+                    "a",
+                    None,
+                    Mods {
+                        shift: true,
+                        ctrl: true,
+                        ..Mods::default()
+                    }
+                ),
+                key("up", None, Mods::default()),
+                TermEvent::Interrupt,
+            ]
+        );
+        assert!(!p.has_pending(), "escape needs no wait");
+        assert_eq!(
+            p.feed(b"\x1b[113;2u\x1b[49u\x1b[49;2u"),
+            vec![
+                key("q", Some("Q"), shift),
+                key("1", Some("1"), Mods::default()),
+                key("1", None, shift),
+            ]
+        );
+    }
+
+    #[test]
+    fn without_kitty_keys_eight_is_meta() {
+        let mut p = Parser::default();
+        let alt = Mods {
+            alt: true,
+            ..Mods::default()
+        };
+        assert_eq!(p.feed(b"\x1b[1;9A"), vec![key("up", None, alt)]);
     }
 
     #[test]

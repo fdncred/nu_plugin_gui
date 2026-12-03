@@ -62,7 +62,7 @@ impl PluginCommand for GuiList {
     fn run(
         &self,
         _plugin: &GuiPlugin,
-        _engine: &EngineInterface,
+        engine: &EngineInterface,
         call: &EvaluatedCall,
         input: PipelineData,
     ) -> Result<PipelineData, LabeledError> {
@@ -72,6 +72,6 @@ impl PluginCommand for GuiList {
         build.widget.source = closure_arg(call, 1)?;
         build.widget.hooks.on_select = closure_flag(call, "on-select")?;
         build.widget.hooks.on_submit = closure_flag(call, "on-submit")?;
-        build.finish()
+        build.finish(engine)
     }
 }

@@ -40,7 +40,7 @@ impl PluginCommand for GuiSeparator {
     fn run(
         &self,
         _plugin: &GuiPlugin,
-        _engine: &EngineInterface,
+        engine: &EngineInterface,
         call: &EvaluatedCall,
         input: PipelineData,
     ) -> Result<PipelineData, LabeledError> {
@@ -48,6 +48,6 @@ impl PluginCommand for GuiSeparator {
             vertical: call.has_flag("vertical")?,
             label: call.opt(0)?,
         };
-        Build::new(call, input, "separator", kind)?.finish()
+        Build::new(call, input, "separator", kind)?.finish(engine)
     }
 }

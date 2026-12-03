@@ -66,6 +66,11 @@ impl Tty {
         None
     }
 
+    /// Every Windows terminal gets the kitty graphics queries.
+    pub fn asks_kitty(&self) -> bool {
+        true
+    }
+
     pub fn adjust_caps(&self, caps: &mut Caps) {
         caps.temp_files = false;
     }

@@ -51,6 +51,53 @@ impl TreeNode {
     }
 }
 
+/// A tree as a search leaves it: the nodes to show and the folders to open
+/// so the matches inside them show.
+#[derive(Debug, Clone, Default)]
+pub struct Filtered {
+    pub nodes: Vec<TreeNode>,
+    /// Paths of the nodes kept only because something under them matched.
+    pub open: Vec<String>,
+}
+
+/// Keep the nodes `matches` accepts, each with everything under it, and the
+/// nodes that lead to them.
+///
+/// # Arguments
+///
+/// * `nodes` - the whole tree
+/// * `matches` - whether a node matches the search
+///
+/// # Returns
+///
+/// The kept nodes, and the paths of the ones kept only for a match below
+/// them, which the view opens.
+pub fn filter(nodes: Vec<TreeNode>, matches: &impl Fn(&TreeNode) -> bool) -> Filtered {
+    fn keep(
+        nodes: Vec<TreeNode>,
+        matches: &impl Fn(&TreeNode) -> bool,
+        open: &mut Vec<String>,
+    ) -> Vec<TreeNode> {
+        nodes
+            .into_iter()
+            .filter_map(|mut node| {
+                if matches(&node) {
+                    return Some(node);
+                }
+                node.children = keep(std::mem::take(&mut node.children), matches, open);
+                if node.children.is_empty() {
+                    return None;
+                }
+                open.push(node.path.clone());
+                Some(node)
+            })
+            .collect()
+    }
+    let mut open = Vec::new();
+    let nodes = keep(nodes, matches, &mut open);
+    Filtered { nodes, open }
+}
+
 /// Nodes for nested data: a record's keys, a list's indexes. Leaves show
 /// `key: value`.
 pub fn from_value(value: &Value, config: &Config) -> Vec<TreeNode> {
@@ -182,6 +229,32 @@ mod tests {
         assert_eq!(nodes[0].children[0].path, "a.b");
         assert_eq!(nodes[0].children[0].label, "b: 1");
         assert!(nodes[1].find("c.0").is_some());
+    }
+
+    #[test]
+    fn a_filter_keeps_matches_and_opens_the_way_to_them() {
+        let mut inner = Record::new();
+        inner.push("needle", Value::test_int(1));
+        inner.push("hay", Value::test_int(2));
+        let mut outer = Record::new();
+        outer.push("a", Value::test_record(inner));
+        outer.push("b", Value::test_int(3));
+        let mut found = Record::new();
+        found.push("x", Value::test_int(4));
+        outer.push("needles", Value::test_record(found));
+        let nodes = from_value(&Value::test_record(outer), &Config::default());
+
+        let filtered = filter(nodes, &|n: &TreeNode| n.label.contains("needle"));
+
+        let paths: Vec<&str> = filtered.nodes.iter().map(|n| n.path.as_str()).collect();
+        assert_eq!(paths, ["a", "needles"]);
+        assert_eq!(filtered.nodes[0].children.len(), 1, "hay is dropped");
+        assert_eq!(
+            filtered.nodes[1].children.len(),
+            1,
+            "a match keeps its children"
+        );
+        assert_eq!(filtered.open, ["a"]);
     }
 
     #[test]

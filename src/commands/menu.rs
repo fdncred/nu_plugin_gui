@@ -23,9 +23,9 @@ impl PluginCommand for GuiMenu {
 
     fn extra_description(&self) -> &str {
         "Each entry is a record {name, items?, action?, key?}: name is the text, items a list of \
-entries for a dropdown (nested lists become submenus), action the hook an item runs, key a chord \
-shown beside the item and bound while the window is open. A '-' string is a separator. The menu \
-is drawn inside the window, above the other widgets, on every platform."
+entries for a dropdown (an entry with its own items is a submenu), action the hook an item runs, \
+key a chord shown beside the item and bound while the window is open. A '-' string is a separator. \
+The menu is drawn inside the window, above the other widgets, on every platform."
     }
 
     fn signature(&self) -> Signature {
@@ -54,13 +54,13 @@ is drawn inside the window, above the other widgets, on every platform."
     fn run(
         &self,
         _plugin: &GuiPlugin,
-        _engine: &EngineInterface,
+        engine: &EngineInterface,
         call: &EvaluatedCall,
         input: PipelineData,
     ) -> Result<PipelineData, LabeledError> {
         let list: Vec<Value> = call.req(0)?;
         let items = list.iter().map(menu_item).collect::<Result<Vec<_>, _>>()?;
-        Build::new(call, input, "menu", Kind::Menu { items })?.finish()
+        Build::new(call, input, "menu", Kind::Menu { items })?.finish(engine)
     }
 }
 

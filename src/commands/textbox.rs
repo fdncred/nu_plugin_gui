@@ -67,7 +67,7 @@ submits the window, so `gui textbox | gui run | get selected` is a prompt."
     fn run(
         &self,
         _plugin: &GuiPlugin,
-        _engine: &EngineInterface,
+        engine: &EngineInterface,
         call: &EvaluatedCall,
         input: PipelineData,
     ) -> Result<PipelineData, LabeledError> {
@@ -85,6 +85,6 @@ submits the window, so `gui textbox | gui run | get selected` is a prompt."
         let mut build = Build::new(call, input, "textbox", Kind::TextBox(opts))?;
         build.widget.hooks.on_change = closure_flag(call, "on-change")?;
         build.widget.hooks.on_submit = closure_flag(call, "on-submit")?;
-        build.finish()
+        build.finish(engine)
     }
 }

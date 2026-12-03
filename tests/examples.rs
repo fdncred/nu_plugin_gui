@@ -38,6 +38,9 @@ fn command_examples() -> Result<(), ShellError> {
     t.test_command_examples(&GuiRadio)?;
     t.test_command_examples(&GuiSelect)?;
     t.test_command_examples(&GuiSlider)?;
+    t.test_command_examples(&GuiNumber)?;
+    t.test_command_examples(&GuiDate)?;
+    t.test_command_examples(&GuiColor)?;
     t.test_command_examples(&GuiSearch)?;
     t.test_command_examples(&GuiTable)?;
     t.test_command_examples(&GuiTree)?;

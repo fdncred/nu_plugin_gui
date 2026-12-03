@@ -50,7 +50,7 @@ impl PluginCommand for GuiSplit {
     fn run(
         &self,
         _plugin: &GuiPlugin,
-        _engine: &EngineInterface,
+        engine: &EngineInterface,
         call: &EvaluatedCall,
         input: PipelineData,
     ) -> Result<PipelineData, LabeledError> {
@@ -62,6 +62,6 @@ impl PluginCommand for GuiSplit {
             vertical: call.has_flag("vertical")?,
             sizes,
         };
-        Build::container(call, input, "split", 0, kind)?.finish()
+        Build::container(call, input, "split", 0, kind)?.finish(engine)
     }
 }

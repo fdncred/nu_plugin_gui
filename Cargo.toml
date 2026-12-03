@@ -24,12 +24,18 @@ nu-protocol = "0.117.0"
 gpui = { package = "gpui-kit", version = "0.11.0", features = ["syntect", "test-support"] }
 
 anyhow = "1.0.105"
+# The dates `gui date` holds: local midnight on the day picked. Already in
+# the tree through nu-protocol.
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 # Nushell's config directory, where the settings picked in a window are
 # saved, found as Nushell finds it. The version Nushell's crates use.
 dirs = "7.0.0"
 base64 = "0.23.1"
 futures = "0.3.34"
 icy_sixel = "0.7.0"
+# The days gpui-component's date picker takes and gives. Already in the tree
+# through gpui-component.
+jiff = "1.0.3"
 # The image type GPUI's offscreen renderers return; features come from GPUI.
 image = { version = "0.25.10", default-features = false }
 # File names colored as Nushell's `ls` colors them: `LS_COLORS`, or

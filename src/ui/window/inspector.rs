@@ -9,7 +9,16 @@
 //! Widgets are found by where they were drawn. While the inspector is open,
 //! the wrapper around each widget reports where its one child landed
 //! (`on_children_prepainted`). The wrappers are drawn whether or not the
-//! inspector is open, so opening it moves nothing.
+//! inspector is open, so opening it moves nothing. Table cells, list items
+//! and menu bar entries report the same way, so the panel can say which
+//! row, cell or item is under the pointer. Entries of a menu's popup are
+//! drawn by gpui-component and aren't found.
+//!
+//! A dropdown, popup menu or dialog drawn over the GUI takes the pointer
+//! from the overlay that follows it. Over one, the panel keeps describing
+//! the widget it did, usually the one that opened it, rather than the
+//! widget underneath, and an Alt-click there pins nothing. The outline
+//! stays with its widget, under the popup.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -22,7 +31,7 @@ use gpui::component::{
 };
 use gpui::{
     AnyElement, App, BorderStyle, Bounds, Context, CursorStyle, DispatchPhase, Div, Focusable,
-    HitboxBehavior, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
+    Hitbox, HitboxBehavior, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Point, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window, canvas, div, px, quad,
 };
@@ -30,21 +39,27 @@ use gpui::{
 use super::{Control, GuiWindow, SETTINGS_KEYS, duration_text};
 use crate::model::inspect::{self, Fact, LogEntry};
 use crate::model::widget::{ChartKind, Kind};
-
-/// The key that opens and closes the inspector. A plain function key
-/// reaches the window from a terminal too, where Cmd chords don't.
-pub(super) const TOGGLE_KEY: &str = "f12";
+use crate::ui::controls::{self, PartRecorder, Parts};
 
 /// Most width the panel takes, in pixels.
 const PANEL_WIDTH: f32 = 380.;
 
-/// Most of a narrow window's width the panel takes.
+/// Most of a narrow window's width a lone docked panel takes.
 const PANEL_SHARE: f32 = 0.45;
 
-/// The width of a panel docked on the right of `window`, the inspector's or
-/// a hook's.
-pub(super) fn docked_width(window: &Window) -> Pixels {
-    px(PANEL_WIDTH.min(f32::from(window.viewport_size().width) * PANEL_SHARE))
+/// Most of a narrow window's width two docked panels take together, so the
+/// GUI keeps the rest.
+const PANELS_SHARE: f32 = 0.6;
+
+/// The width of each panel docked on the right of `window`, the
+/// inspector's or a hook's, when `docked` of them are open.
+pub(super) fn docked_width(window: &Window, docked: usize) -> Pixels {
+    let share = if docked > 1 {
+        PANELS_SHARE / docked as f32
+    } else {
+        PANEL_SHARE
+    };
+    px(PANEL_WIDTH.min(f32::from(window.viewport_size().width) * share))
 }
 
 /// Width of the names in the panel: room for `--case-sensitive`.
@@ -80,7 +95,14 @@ pub(super) struct Inspector {
     frame: Rc<RefCell<Drawn>>,
     /// The last whole frame, which the panel describes.
     last: Drawn,
+    /// The rows, cells, items and menu entries of the frame being drawn.
+    parts: Rc<RefCell<Parts>>,
+    /// Those of the last whole frame.
+    last_parts: Parts,
     pointer: Point<Pixels>,
+    /// Whether the pointer is over something drawn over the GUI, such as a
+    /// dropdown or a dialog.
+    covered: bool,
     /// The widget last under the pointer. It stays when the pointer leaves
     /// every widget, such as for the panel.
     hovered: Option<String>,
@@ -105,7 +127,10 @@ impl Inspector {
         Self {
             frame: Rc::default(),
             last: Vec::new(),
+            parts: Rc::default(),
+            last_parts: Vec::new(),
             pointer,
+            covered: false,
             hovered: None,
             pinned: None,
             last_key: None,
@@ -159,6 +184,23 @@ fn hit_test(drawn: &Drawn, point: Point<Pixels>, depth: impl Fn(&str) -> usize) 
         .map(|(id, _)| id.as_str())
 }
 
+/// Whether something drawn over the GUI, such as a dropdown or a dialog,
+/// is at `point`: it is over the overlay, which it keeps from being
+/// hovered. Beside the GUI, over a docked panel, nothing covers it.
+fn covered(overlay: &Hitbox, point: Point<Pixels>, window: &Window) -> bool {
+    overlay.bounds.contains(&point) && !overlay.is_hovered(window)
+}
+
+/// The smallest of widget `id`'s rows, cells or items drawn at `point`.
+fn part_at<'a>(parts: &'a Parts, id: &str, point: Point<Pixels>) -> Option<&'a str> {
+    let area = |b: &Bounds<Pixels>| f32::from(b.size.width) * f32::from(b.size.height);
+    parts
+        .iter()
+        .filter(|(owner, _, bounds)| owner == id && bounds.contains(&point))
+        .min_by(|(_, _, a), (_, _, b)| area(a).total_cmp(&area(b)))
+        .map(|(_, part, _)| part.as_str())
+}
+
 impl GuiWindow {
     /// Have `wrapper` report where its only child, widget `id`, is drawn,
     /// while the inspector is open.
@@ -168,16 +210,47 @@ impl GuiWindow {
         };
         let frame = inspector.frame.clone();
         let id = id.to_string();
-        wrapper.on_children_prepainted(move |children, window, _| {
-            let Some(bounds) = children.first() else {
-                return;
-            };
-            // A widget scrolled out of its parent still has bounds there.
-            let shown = bounds.intersect(&window.content_mask().bounds);
-            if shown.size.width > px(0.) && shown.size.height > px(0.) {
-                frame.borrow_mut().push((id.clone(), shown));
-            }
+        controls::on_drawn(wrapper, move |shown| {
+            frame.borrow_mut().push((id.clone(), shown));
         })
+    }
+
+    /// A recorder for widget `id`'s rows, cells or items while the
+    /// inspector is open.
+    pub(super) fn part_recorder(&self, id: &str) -> Option<PartRecorder> {
+        let inspector = self.inspector.as_ref()?;
+        Some(PartRecorder::new(id, inspector.parts.clone()))
+    }
+
+    /// Give each table and list a recorder for its cells or items while the
+    /// inspector is open, and take it back when it closes.
+    pub(super) fn sync_part_recorders(&self, cx: &mut Context<Self>) {
+        let frame = self.inspector.as_ref().map(|i| &i.parts);
+        // Whether a delegate holds what it should: a recorder for this
+        // inspector while one is open, and none otherwise.
+        let current = |held: Option<&PartRecorder>| match (held, frame) {
+            (Some(held), Some(frame)) => held.records_into(frame),
+            (held, frame) => held.is_none() && frame.is_none(),
+        };
+        for (id, state) in &self.controls {
+            match &state.control {
+                Control::Table(table) if !current(table.read(cx).delegate().parts.as_ref()) => {
+                    let recorder = self.part_recorder(id);
+                    table.update(cx, |t, cx| {
+                        t.delegate_mut().parts = recorder;
+                        cx.notify();
+                    });
+                }
+                Control::List(list) if !current(list.read(cx).delegate().parts.as_ref()) => {
+                    let recorder = self.part_recorder(id);
+                    list.update(cx, |l, cx| {
+                        l.delegate_mut().parts = recorder;
+                        cx.notify();
+                    });
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Open the inspector, or close it.
@@ -193,11 +266,13 @@ impl GuiWindow {
     pub(super) fn begin_inspector_frame(&mut self) {
         if let Some(inspector) = &mut self.inspector {
             inspector.last = std::mem::take(&mut *inspector.frame.borrow_mut());
+            inspector.last_parts = std::mem::take(&mut *inspector.parts.borrow_mut());
         }
     }
 
     /// Get the panel ready to draw. The session's facts about its widget
-    /// are worked out again only for another widget or a changed session.
+    /// are worked out again only for another widget or a changed session,
+    /// and another widget's start scrolled to the top.
     /// The log stays at its newest entry while it is scrolled to the
     /// bottom, and goes there when it starts showing something else.
     pub(super) fn prepare_inspector(&mut self) {
@@ -216,6 +291,11 @@ impl GuiWindow {
             inspector.facts = None;
             return;
         };
+        // Another widget's facts start at the top, where the line naming
+        // what the pointer is on goes.
+        if !matches!(&inspector.facts, Some((cached, _, _)) if *cached == id) {
+            inspector.scroll.set_offset(Point::default());
+        }
         let fresh = matches!(
             &inspector.facts,
             Some((cached, at, _)) if *cached == id && *at == self.changes
@@ -233,17 +313,26 @@ impl GuiWindow {
         hit_test(&frame, point, |id| self.session.ancestors_of(id).len()).map(str::to_string)
     }
 
-    fn pointer_moved(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
-        let hit = self.widget_at(position);
+    fn pointer_moved(&mut self, position: Point<Pixels>, covered: bool, cx: &mut Context<Self>) {
+        // Over a popup, the widget underneath isn't what the pointer is on.
+        let hit = if covered {
+            None
+        } else {
+            self.widget_at(position)
+        };
         let Some(inspector) = &mut self.inspector else {
             return;
         };
         // A redraw can bring a move that goes nowhere; drawing again for it
         // would never stop.
-        if inspector.pointer == position && (hit.is_none() || hit == inspector.hovered) {
+        if inspector.pointer == position
+            && inspector.covered == covered
+            && (hit.is_none() || hit == inspector.hovered)
+        {
             return;
         }
         inspector.pointer = position;
+        inspector.covered = covered;
         if hit.is_some() {
             inspector.hovered = hit;
         }
@@ -256,8 +345,12 @@ impl GuiWindow {
     /// # Returns
     ///
     /// Whether the press pinned or unpinned, so nothing else gets it.
-    fn pressed(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) -> bool {
-        let hit = self.widget_at(event.position);
+    fn pressed(&mut self, event: &MouseDownEvent, covered: bool, cx: &mut Context<Self>) -> bool {
+        let hit = if covered {
+            None
+        } else {
+            self.widget_at(event.position)
+        };
         let Some(inspector) = &mut self.inspector else {
             return false;
         };
@@ -316,20 +409,26 @@ impl GuiWindow {
                     ));
                 }
                 // Window listeners hear the pointer over popups and dialogs
-                // too, where the GUI's own elements don't.
+                // too, where the GUI's own elements don't. Those block the
+                // mouse, so this layer isn't hovered under them.
                 let moved = view.clone();
-                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                let over = hitbox.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture {
-                        let _ = moved.update(cx, |this, cx| this.pointer_moved(event.position, cx));
+                        let covered = covered(&over, event.position, window);
+                        let _ = moved.update(cx, |this, cx| {
+                            this.pointer_moved(event.position, covered, cx)
+                        });
                     }
                 });
                 let pressed = view;
-                window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
+                window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                     if phase != DispatchPhase::Capture {
                         return;
                     }
+                    let covered = covered(&hitbox, event.position, window);
                     let pinned = pressed
-                        .update(cx, |this, cx| this.pressed(event, cx))
+                        .update(cx, |this, cx| this.pressed(event, covered, cx))
                         .unwrap_or(false);
                     if pinned {
                         cx.stop_propagation();
@@ -352,14 +451,24 @@ impl GuiWindow {
     ) -> Option<AnyElement> {
         let inspector = self.inspector.as_ref()?;
         let theme = cx.theme().clone();
-        let width = docked_width(window);
+        let width = docked_width(window, self.docked_panels());
         let status = match (&inspector.pinned, &inspector.hovered) {
             (Some(id), _) => format!("Pinned to {id}. Alt-click it to let go."),
             (None, Some(_)) => "Following the pointer. Alt-click a widget to pin it.".into(),
             (None, None) => "Point at a widget. Alt-click one to pin it.".into(),
         };
+        let target = inspector.target();
+        // What the pointer is on goes first, so it shows without scrolling
+        // the panel: reading it keeps the pointer there, and off the panel.
+        let on = if inspector.covered {
+            Some(Fact::new("pointer", "over a popup or dialog, not a widget"))
+        } else {
+            target
+                .and_then(|id| part_at(&inspector.last_parts, id, inspector.pointer))
+                .map(|part| Fact::new("under the pointer", part))
+        };
         let mut sections = Vec::new();
-        if let Some(id) = inspector.target() {
+        if let Some(id) = target {
             let mut widget = match &inspector.facts {
                 Some((cached, _, facts)) if cached == id => facts.clone(),
                 _ => inspect::widget_facts(&self.session, id),
@@ -369,9 +478,12 @@ impl GuiWindow {
         }
         sections.push((
             "Pointer".into(),
-            self.pointer_facts(inspector, inspector.target().unwrap_or(""), window),
+            self.pointer_facts(inspector, target.unwrap_or(""), window),
         ));
         sections.push(("Window".into(), self.window_facts(inspector, window, cx)));
+        if let Some((_, first)) = sections.first_mut() {
+            first.splice(0..0, on);
+        }
 
         let view = cx.weak_entity();
         let header = h_flex()
@@ -401,7 +513,10 @@ impl GuiWindow {
                     .ghost()
                     .xsmall()
                     .icon(IconName::Close)
-                    .tooltip("Close the inspector (F12)")
+                    .tooltip(format!(
+                        "Close the inspector ({})",
+                        self.inspector_key_text(cx)
+                    ))
                     .on_click(move |_, window, cx| {
                         let _ = view.update(cx, |this, cx| this.toggle_inspector(window, cx));
                     }),
@@ -651,6 +766,27 @@ impl GuiWindow {
                     selected.unwrap_or_else(|| "nothing".into()),
                 ));
             }
+            Some(Control::Date(state)) => {
+                let state = state.read(cx);
+                let day = state.date().to_string();
+                let shown = if day.is_empty() {
+                    "nothing".into()
+                } else {
+                    day
+                };
+                facts.push(Fact::new("picked", shown));
+                facts.push(focus(state, cx));
+            }
+            Some(Control::Color(state)) => {
+                let state = state.read(cx);
+                facts.push(Fact::new(
+                    "picked",
+                    state
+                        .value()
+                        .map_or_else(|| "nothing".into(), super::style::hex_of),
+                ));
+                facts.push(focus(state, cx));
+            }
             Some(Control::Preview(_) | Control::Log(_) | Control::Markdown(_)) | None => {}
         }
         if let Some(slot) = slot {
@@ -845,7 +981,10 @@ impl GuiWindow {
             ),
             Fact::new(
                 "window keys",
-                format!("F12 inspector; {SETTINGS_KEYS} settings"),
+                format!(
+                    "{} inspector; {SETTINGS_KEYS} settings",
+                    self.inspector_key_text(cx)
+                ),
             ),
             Fact::new("widgets", widgets.to_string()),
             Fact::new(
@@ -892,6 +1031,9 @@ fn control_name(kind: &Kind, control: Option<&Control>) -> &'static str {
         Kind::Radio(_) => "RadioGroup",
         Kind::Select(_) => "Select",
         Kind::Slider(_) => "Slider",
+        Kind::Number(_) => "NumberInput",
+        Kind::Date(_) => "DatePicker",
+        Kind::Color(_) => "ColorSelect",
         Kind::Table(_) => "DataTable",
         Kind::Tree(_) => "Tree",
         Kind::List(_) => "List",
@@ -954,13 +1096,37 @@ fn click_text(event: &MouseDownEvent) -> String {
 mod tests {
     use gpui::{Bounds, point, px, size};
 
-    use super::{Drawn, hit_test};
+    use super::{Drawn, hit_test, part_at};
+    use crate::ui::controls::Parts;
 
     fn drawn(id: &str, x: f32, y: f32, w: f32, h: f32) -> (String, Bounds<gpui::Pixels>) {
         (
             id.to_string(),
             Bounds::new(point(px(x), px(y)), size(px(w), px(h))),
         )
+    }
+
+    #[test]
+    fn the_cell_under_the_pointer_is_named_for_its_own_table() {
+        let cell = |id: &str, part: &str, x: f32, y: f32| {
+            let (id, bounds) = drawn(id, x, y, 50., 20.);
+            (id, part.to_string(), bounds)
+        };
+        let parts: Parts = vec![
+            cell("t", "row 0, column a", 0., 0.),
+            cell("t", "row 0, column b", 50., 0.),
+            cell("t", "row 1, column a", 0., 20.),
+            cell("other", "item 0", 0., 0.),
+        ];
+        let at = |x: f32, y: f32| part_at(&parts, "t", point(px(x), px(y)));
+
+        assert_eq!(at(60., 5.), Some("row 0, column b"));
+        assert_eq!(at(10., 25.), Some("row 1, column a"));
+        assert_eq!(at(60., 25.), None, "no cell drawn there");
+        assert_eq!(
+            part_at(&parts, "other", point(px(10.), px(5.))),
+            Some("item 0")
+        );
     }
 
     #[test]

@@ -59,7 +59,7 @@ same chord wins. Keys a focused text field consumes (plain letters) don't reach 
     fn run(
         &self,
         _plugin: &GuiPlugin,
-        _engine: &EngineInterface,
+        engine: &EngineInterface,
         call: &EvaluatedCall,
         input: PipelineData,
     ) -> Result<PipelineData, LabeledError> {
@@ -68,11 +68,11 @@ same chord wins. Keys a focused text field consumes (plain letters) don't reach 
         if chord.trim().is_empty() {
             return Err(LabeledError::new("Empty key chord").with_label("name a key", span));
         }
-        let mut app = GuiApp::from_input(input, span)?;
+        let (mut app, stream) = GuiApp::from_input(input, false, span)?;
         app.binds.push(Bind {
             chord,
             closure: call.req(1)?,
         });
-        Ok(app.into_pipeline(span))
+        Ok(crate::stream::finish(engine, app, stream, span)?)
     }
 }

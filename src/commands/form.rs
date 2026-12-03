@@ -34,10 +34,10 @@ impl PluginCommand for GuiForm {
     fn run(
         &self,
         _plugin: &GuiPlugin,
-        _engine: &EngineInterface,
+        engine: &EngineInterface,
         call: &EvaluatedCall,
         input: PipelineData,
     ) -> Result<PipelineData, LabeledError> {
-        Build::container(call, input, "form", 0, Kind::Form)?.finish()
+        Build::container(call, input, "form", 0, Kind::Form)?.finish(engine)
     }
 }
