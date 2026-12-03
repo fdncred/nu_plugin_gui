@@ -1,8 +1,10 @@
 [package]
 name = "nu_plugin_gui"
-version = "0.3.0"
+version = "0.4.0"
 authors = ["Darren Schroeder"]
 edition = "2024"
+# gpui-kit 0.12 uses str::trim_prefix, stable since Rust 1.100.
+rust-version = "1.100"
 description = "A Nushell plugin that builds desktop GUIs from composable `gui` commands, drawn with GPUI"
 license = "MIT"
 repository = "https://github.com/fdncred/nu_plugin_gui"
@@ -21,7 +23,7 @@ nu-protocol = "0.117.0"
 # brings GPUI's offscreen renderers, which `gui run --term` draws with, and
 # `render_to_image`, which `gui run --snapshot` uses. `syntect` colors the
 # code blocks in `gui markdown`.
-gpui = { package = "gpui-kit", version = "0.11.0", features = ["syntect", "test-support"] }
+gpui = { package = "gpui-kit", version = "0.12.0", features = ["syntect", "test-support"] }
 
 anyhow = "1.0.105"
 # The dates `gui date` holds: local midnight on the day picked. Already in
@@ -35,7 +37,7 @@ futures = "0.3.34"
 icy_sixel = "0.7.0"
 # The days gpui-component's date picker takes and gives. Already in the tree
 # through gpui-component.
-jiff = "1.0.3"
+jiff = "1.1.0"
 # The image type GPUI's offscreen renderers return; features come from GPUI.
 image = { version = "0.25.10", default-features = false }
 # File names colored as Nushell's `ls` colors them: `LS_COLORS`, or
@@ -64,21 +66,23 @@ unicode-width = "0.2.3"
 # it is the version gpui-component's `syntect` feature uses, so one copy of
 # the grammars serves both.
 syntect = { version = "5.3.0", default-features = false, features = ["parsing", "default-themes", "regex-fancy"] }
-two-face = { version = "0.4.5", default-features = false, features = ["syntect-fancy"] }
+two-face = { version = "0.5.3", default-features = false, features = ["syntect-fancy"] }
 typetag = "0.2.23"
 # Colors in text from closures (`nu-highlight`, `bat --color=always`):
 # a terminal's escape parser, already in the tree.
-vte = "0.14.1"
+vte = "0.15.0"
 
 [target."cfg(unix)".dependencies]
 libc = "0.2.191"
 
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Threading"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Threading"] }
 # GPUI's own offscreen renderers are Metal on macOS and wgpu on Linux. On
 # Windows it has none, so `gui run --term` uses wgpu's there, as fffinder does.
-gpui-pre-wgpu = { version = "0.3.14", features = ["test-support"] }
-# The window handle type GPUI's Windows platform window returns.
+gpui-pre-wgpu = { version = "0.3.15", features = ["test-support"] }
+# The window handle type GPUI's Windows platform window returns. It has to be
+# the `windows` version GPUI uses (0.62 for gpui-kit 0.12), not the newest, or
+# its HWND is a different type.
 windows = { version = "0.62.2", features = ["Win32_Foundation"] }
 
 [dev-dependencies]

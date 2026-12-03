@@ -22,7 +22,7 @@ plugin add ~/.cargo/bin/nu_plugin_gui    # nu_plugin_gui.exe on Windows
 plugin use gui
 ```
 
-To build a checkout, run `cargo install --path .` and then the same `plugin add` and `plugin use`. On Linux the plugin needs `libxcb`, `libxkbcommon`, `libxkbcommon-x11` and `fontconfig`. Building there needs `libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig-dev` on Debian and Ubuntu, and `build.rs` names any that are missing.
+Building from source needs Rust 1.100 or newer. To build a checkout, run `cargo install --path .` and then the same `plugin add` and `plugin use`. On Linux the plugin needs `libxcb`, `libxkbcommon`, `libxkbcommon-x11` and `fontconfig`. Building there needs `libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig-dev` on Debian and Ubuntu, and `build.rs` names any that are missing.
 
 So far the GUI has been opened only on macOS. On Windows 10 the plugin builds and its tests pass, and on Linux it has only been checked with clippy.
 
