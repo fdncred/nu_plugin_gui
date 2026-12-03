@@ -1,4 +1,4 @@
-# Checks the utilities in demos.nu without opening a window: each one
+# Checks the utilities in this folder without opening a window: each one
 # replays `gui debug` events, and the test checks what it returns or what
 # it did to the files. A hook that fails makes its demo fail.
 #
@@ -41,9 +41,10 @@ def "test convert" [] {
 }
 
 def "test env" [] {
-    let index = $env | columns | sort | enumerate | where item == HOME | get 0.index
-    let picked = demo env --events [{change: find, value: HOME} {select: vars, index: $index} {submit: vars}]
-    assert equal $picked {name: HOME, value: $env.HOME}
+    # PWD, not HOME: Windows has no HOME, and Nushell sets PWD everywhere.
+    let index = $env | columns | sort | enumerate | where item == PWD | get 0.index
+    let picked = demo env --events [{change: find, value: PWD} {select: vars, index: $index} {submit: vars}]
+    assert equal $picked {name: PWD, value: $env.PWD}
 
     # A closure shows its source, as `to json --serialize` writes it. Its
     # name sorts first, so it heads any list it is in.
@@ -108,6 +109,9 @@ def "test ir" [] {
     # highlighted, which j then moves it along with, all without a failing hook.
     let keys = [k space j j space j] | each {|k| {key: $k} }
     assert equal (demo ir $hello --events $keys | get index) 3
+    # Sorted by a column, j steps in the order the rows show.
+    let sorted = [{sort: insts, column: '#', descending: true} {select: insts, index: 2} {key: j}]
+    assert equal (demo ir $hello --events $sorted | get index) 1
 
     # A closure literal leads into its block; a call to a built-in leads nowhere.
     let outer = { [1] | each {|x| $x } }
@@ -240,6 +244,8 @@ def "test dashboard" [] {
     assert ($state.values.mem > 0 and $state.values.mem < 1)
     assert ($state.values.uptime | str contains ', up ')
     assert ($state.values.load | str starts-with 'load average')
+    # The first reading and the three refreshes.
+    assert equal ($state.vars.readings | length) 4
     assert equal (demo dashboard --events [{key: ctrl-q}] | get action) quit
 }
 

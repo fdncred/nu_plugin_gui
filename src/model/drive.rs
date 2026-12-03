@@ -7,7 +7,7 @@ use nu_protocol::shell_error::generic::GenericError;
 use nu_protocol::{Record, ShellError, Span, Value};
 
 use super::app::widget_record;
-use super::session::{Effect, Event, Session};
+use super::session::{Effect, Event, Session, Sort};
 use super::widget::{Kind, Widget};
 
 /// Most effects one `gui debug` call carries out. Hooks that keep setting
@@ -35,8 +35,8 @@ pub fn drain(
         }
         match effect {
             Effect::Hook { closure, event } => {
-                let result = eval(&closure, session.state_record(Some(event)));
-                queue.extend(session.hook_done(result));
+                let result = eval(&closure, session.state_record(Some(event.clone())));
+                queue.extend(session.hook_done(&closure, &event, result));
             }
             Effect::Source {
                 id,
@@ -50,6 +50,7 @@ pub fn drain(
             Effect::Notify(_)
             | Effect::Focus(_)
             | Effect::Dialog(_)
+            | Effect::Confirm(_)
             | Effect::Title(_)
             | Effect::Theme(_)
             | Effect::Close => {}
@@ -64,7 +65,8 @@ pub fn drain(
 /// `{select: id, index: n}`, `{select: id, path: 'a.b'}`,
 /// `{check: id, index: n, on?: bool}`, `{page: tab-id, index: n}`,
 /// `{focus: id}`, `{key: 'cmd-s'}`, `{menu: id, path: [0 1]}` (indexes or
-/// item names), `{refresh: true}`, `{close: true}`.
+/// item names), `{refresh: true}`, `{confirm: bool}` (OK or Cancel on a
+/// hook's question), `{close: true}`.
 pub fn parse_event(session: &Session, value: &Value) -> Result<Event, ShellError> {
     let span = value.span();
     let bad = |msg: String| {
@@ -151,6 +153,24 @@ pub fn parse_event(session: &Session, value: &Value) -> Result<Event, ShellError
                 .unwrap_or(true);
             Event::Check(id, index, on)
         }
+        "sort" => {
+            let id = str_field("sort")?;
+            known(&id)?;
+            let sort = match rec.get("column") {
+                None | Some(Value::Nothing { .. }) => None,
+                Some(column) => Some(Sort {
+                    column: column
+                        .coerce_string()
+                        .map_err(|_| bad("'column' must be a string".into()))?,
+                    descending: rec
+                        .get("descending")
+                        .map(|v| v.as_bool())
+                        .transpose()?
+                        .unwrap_or(false),
+                }),
+            };
+            Event::Sort(id, sort)
+        }
         "page" => {
             let id = str_field("page")?;
             known(&id)?;
@@ -175,6 +195,13 @@ pub fn parse_event(session: &Session, value: &Value) -> Result<Event, ShellError
         }
         "refresh" => Event::Refresh,
         "close" => Event::Close,
+        "confirm" => {
+            if session.question().is_none() {
+                return Err(bad("no hook asked a question to answer".into()));
+            }
+            let answer = rec.get("confirm").map(|v| v.as_bool()).transpose()?;
+            Event::Confirm(answer.unwrap_or(true))
+        }
         other => return Err(bad(format!("unknown event '{other}'"))),
     };
     Ok(event)
@@ -265,6 +292,12 @@ pub fn debug_record(session: &Session) -> Value {
             span,
         ),
     );
+    rec.push(
+        "question",
+        session
+            .question()
+            .map_or_else(|| Value::nothing(span), |q| q.to_value(span)),
+    );
     rec.push("closed", Value::bool(session.is_finished(), span));
     Value::record(rec, span)
 }
@@ -290,7 +323,18 @@ fn debug_widget(session: &Session, w: &Widget) -> Value {
             rec.push("rows", Value::int(session.rows(&w.id).len() as i64, span));
         }
         Kind::Tree(_) => {
-            rec.push("nodes", Value::int(session.tree(&w.id).len() as i64, span));
+            let tree = session.tree(&w.id);
+            rec.push("nodes", Value::int(tree.nodes.len() as i64, span));
+            rec.push(
+                "open",
+                Value::list(
+                    tree.open
+                        .into_iter()
+                        .map(|p| Value::string(p, span))
+                        .collect(),
+                    span,
+                ),
+            );
         }
         Kind::Label(_) | Kind::Markdown { .. } | Kind::Preview { .. } => {
             rec.push("text", Value::string(session.text(&w.id), span));

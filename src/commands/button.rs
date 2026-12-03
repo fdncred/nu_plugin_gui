@@ -1,7 +1,7 @@
 use nu_plugin::{EngineInterface, EvaluatedCall, PluginCommand};
 use nu_protocol::{Example, LabeledError, PipelineData, Signature, SyntaxShape};
 
-use super::{Build, builder, closure_arg, input_flags};
+use super::{Build, builder, closure_arg, color_flag, input_flags};
 use crate::GuiPlugin;
 use crate::model::Kind;
 use crate::model::widget::Variant;
@@ -27,7 +27,7 @@ or new data. See `help gui`."
     }
 
     fn signature(&self) -> Signature {
-        input_flags(builder("gui button"))
+        let sig = input_flags(builder("gui button"))
             .required("label", SyntaxShape::String, "Button text.")
             .optional(
                 "hook",
@@ -39,7 +39,8 @@ or new data. See `help gui`."
                 SyntaxShape::String,
                 "Look: default, primary, danger, ghost or outline.",
                 None,
-            )
+            );
+        color_flag(sig, "Tint, in place of --variant")
     }
 
     fn examples(&self) -> Vec<Example<'_>> {
@@ -54,13 +55,18 @@ or new data. See `help gui`."
                 description: "A counter.",
                 result: None,
             },
+            Example {
+                example: "gui button Delete --variant danger {|s| if $s.event.kind == confirm { if $s.event.value { rm notes.txt } } else { {action: confirm, title: Delete, message: 'Delete notes.txt?'} } } | gui run",
+                description: "Ask before deleting: the hook runs again with the answer.",
+                result: None,
+            },
         ]
     }
 
     fn run(
         &self,
         _plugin: &GuiPlugin,
-        _engine: &EngineInterface,
+        engine: &EngineInterface,
         call: &EvaluatedCall,
         input: PipelineData,
     ) -> Result<PipelineData, LabeledError> {
@@ -74,6 +80,6 @@ or new data. See `help gui`."
         };
         let mut build = Build::new(call, input, "button", kind)?;
         build.widget.hooks.on_click = closure_arg(call, 1)?;
-        build.finish()
+        build.finish(engine)
     }
 }

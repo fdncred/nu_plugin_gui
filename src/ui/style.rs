@@ -10,6 +10,7 @@ use gpui::{
 
 use crate::model::Session;
 use crate::model::ansi;
+use crate::model::color::{ThemeColorName, WidgetColor};
 use crate::model::paint::{Color as TermColor, Spans, Style as TermStyle};
 use crate::model::widget::Kind;
 
@@ -27,35 +28,93 @@ pub fn default_size(session: &Session) -> (f32, f32) {
     (560.0, (96.0 + 48.0 * controls).clamp(180.0, 720.0))
 }
 
-/// A color by name (red, green, ...) from the theme, or `#rrggbb`.
-pub fn color(name: &str, theme: &Theme) -> Option<Hsla> {
-    let lower = name.trim().to_ascii_lowercase();
-    if let Some(hex) = lower.strip_prefix('#') {
-        let hex = match hex.len() {
-            3 => hex.chars().flat_map(|c| [c, c]).collect::<String>(),
-            6 => hex.to_string(),
-            _ => return None,
-        };
-        return u32::from_str_radix(&hex, 16).ok().map(|n| rgb(n).into());
+/// A `gui color` value as the color picker takes it.
+///
+/// The picker shows its color's hex with each channel cut down to a whole
+/// byte, so a channel exactly on a byte can come out one lower after the
+/// trip through HSL. Each channel sits a quarter of a step above its byte
+/// instead, which both that and [`hex_of`]'s rounding read as the byte.
+///
+/// # Returns
+///
+/// The color, or `None` when `hex` isn't `#rgb`, `#rrggbb` or `#rrggbbaa`.
+pub fn hex_color(hex: &str) -> Option<Hsla> {
+    let hex = crate::model::pickers::hex(hex)?;
+    let byte = |at: usize| u8::from_str_radix(hex.get(at..at + 2)?, 16).ok();
+    let channel = |at: usize| byte(at).map(|b| (f32::from(b) + 0.25) / 255.0);
+    let alpha = match hex.len() {
+        // Opaque must be exactly 1, or the picker shows an alpha byte.
+        7 => 1.0,
+        _ => channel(7)?,
+    };
+    Some(Hsla::from(Rgba {
+        r: channel(1)?,
+        g: channel(3)?,
+        b: channel(5)?,
+        a: alpha,
+    }))
+}
+
+/// A picked color as `gui color` holds it. Each channel is rounded, as the
+/// picker's own hex field rounds it, so a typed hex or a palette swatch
+/// reads back as written, and so does a color read with [`hex_color`].
+pub fn hex_of(color: Hsla) -> String {
+    let rgba = Rgba::from(color);
+    let byte = |channel: f32| (channel.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let text = format!(
+        "#{:02x}{:02x}{:02x}{:02x}",
+        byte(rgba.r),
+        byte(rgba.g),
+        byte(rgba.b),
+        byte(rgba.a)
+    );
+    crate::model::pickers::hex(&text).unwrap_or(text)
+}
+
+/// The color to hand the picker back after a pick, so its closed field
+/// shows the hex the value holds. That field cuts each channel down to a
+/// byte, so a color exactly on its bytes, as a palette swatch or a typed
+/// hex is, can show one lower; [`hex_color`] builds the same color a
+/// quarter step up.
+///
+/// # Returns
+///
+/// The color to set, or `None` when the picked color is off its bytes, as
+/// a slider drag leaves it, or gray, whose hue a drag still needs.
+pub fn repicked(color: Hsla) -> Option<Hsla> {
+    let rgba = Rgba::from(color);
+    let on_byte = |channel: f32| {
+        let scaled = channel * 255.0;
+        (scaled - scaled.round()).abs() < 1e-3
+    };
+    if color.s == 0.0 || ![rgba.r, rgba.g, rgba.b].into_iter().all(on_byte) {
+        return None;
     }
-    Some(match lower.as_str() {
-        "red" => theme.red,
-        "green" => theme.green,
-        "blue" => theme.blue,
-        "yellow" => theme.yellow,
-        "magenta" | "purple" => theme.magenta,
-        "cyan" => theme.cyan,
-        "primary" => theme.primary,
-        "danger" | "error" => theme.danger,
-        "success" => theme.success,
-        "warning" => theme.warning,
-        "info" => theme.info,
-        "muted" | "gray" | "grey" => theme.muted_foreground,
-        "foreground" | "default" => theme.foreground,
-        "white" => gpui::white(),
-        "black" => gpui::black(),
-        _ => return None,
-    })
+    hex_color(&hex_of(color))
+}
+
+/// A `--color` in the window's theme.
+pub fn color(color: WidgetColor, theme: &Theme) -> Hsla {
+    match color {
+        WidgetColor::Rgb(n) => rgb(n).into(),
+        WidgetColor::Theme(name) => match name {
+            ThemeColorName::Red => theme.red,
+            ThemeColorName::Green => theme.green,
+            ThemeColorName::Blue => theme.blue,
+            ThemeColorName::Yellow => theme.yellow,
+            ThemeColorName::Magenta => theme.magenta,
+            ThemeColorName::Cyan => theme.cyan,
+            ThemeColorName::Primary => theme.primary,
+            ThemeColorName::Danger => theme.danger,
+            ThemeColorName::Success => theme.success,
+            ThemeColorName::Warning => theme.warning,
+            ThemeColorName::Info => theme.info,
+            ThemeColorName::Muted => theme.muted_foreground,
+            ThemeColorName::Foreground => theme.foreground,
+            ThemeColorName::White => gpui::white(),
+            ThemeColorName::Black => gpui::black(),
+        },
+    }
 }
 
 /// Whether a widget keeps its natural width inside a column instead of
@@ -308,6 +367,58 @@ pub fn ansi_text(text: String, theme: &Theme) -> StyledText {
     }
 }
 
+/// A table cell whose text held ANSI escapes: each run in the colors they
+/// ask for, `base` filling in what they leave unset, and the text between
+/// the runs in `base`.
+///
+/// # Arguments
+///
+/// * `text` - the cell's visible text
+/// * `spans` - the runs its escapes colored, in order
+/// * `base` - the cell's own style (its type's color), or `None`
+/// * `theme` - the window's theme
+/// * `backdrop` - what the text is drawn over
+///
+/// # Returns
+///
+/// The text to draw.
+pub fn painted(
+    text: String,
+    spans: &Spans,
+    base: Option<TermStyle>,
+    theme: &Theme,
+    backdrop: &Backdrop,
+) -> StyledText {
+    let runs: Vec<_> = layered(spans, base.unwrap_or_default(), text.len())
+        .into_iter()
+        .map(|(range, style)| (range, highlight(&style, theme, backdrop)))
+        .collect();
+    StyledText::new(text).with_highlights(runs)
+}
+
+/// `spans` over `base`: the runs in order and covering `0..len`, each span
+/// falling back to `base` for the colors it doesn't set.
+fn layered(spans: &Spans, base: TermStyle, len: usize) -> Vec<(Range<usize>, TermStyle)> {
+    let mut runs = Vec::with_capacity(spans.len() * 2 + 1);
+    let mut at = 0;
+    for (range, style) in spans {
+        if at < range.start {
+            runs.push((at..range.start, base));
+        }
+        let style = TermStyle {
+            foreground: style.foreground.or(base.foreground),
+            background: style.background.or(base.background),
+            ..*style
+        };
+        runs.push((range.clone(), style));
+        at = range.end;
+    }
+    if at < len {
+        runs.push((at..len, base));
+    }
+    runs
+}
+
 /// `text` drawn plain up to byte `from` and in `style` after it: a file
 /// name in its `LS_COLORS` (`from` is 0), or the value in a tree's
 /// `key: value`.
@@ -475,6 +586,84 @@ fn rgb_color((r, g, b): (u8, u8, u8)) -> Hsla {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cells_colors_layer_over_its_own() {
+        let green = TermStyle {
+            foreground: Some(TermColor::Green),
+            ..TermStyle::default()
+        };
+        let bold = TermStyle {
+            font_style: lscolors::FontStyle {
+                bold: true,
+                ..lscolors::FontStyle::default()
+            },
+            ..TermStyle::default()
+        };
+        let cyan = TermStyle {
+            foreground: Some(TermColor::BrightCyan),
+            ..TermStyle::default()
+        };
+        // "a " plain, "bc" bold, "d" cyan, "ef" plain.
+        let runs = layered(&vec![(2..4, bold), (4..5, cyan)], green, 7);
+        let bold_green = TermStyle {
+            foreground: Some(TermColor::Green),
+            ..bold
+        };
+        assert_eq!(
+            runs,
+            [
+                (0..2, green),
+                (2..4, bold_green),
+                (4..5, cyan),
+                (5..7, green)
+            ]
+        );
+    }
+
+    #[test]
+    fn picked_colors_read_back_as_written() {
+        for hex in [
+            "#1e66f5",
+            "#000000",
+            "#ffffff",
+            "#7f7f7f",
+            "#1e66f580",
+            "#010203",
+        ] {
+            let color = hex_color(hex).expect("a color");
+            assert_eq!(hex_of(color), hex);
+        }
+        assert_eq!(hex_of(hex_color("#ABC").expect("a color")), "#aabbcc");
+        assert_eq!(hex_color("blue"), None);
+        // A swatch's green-500 sits exactly on its bytes; the closed field
+        // would show it as #21C55E.
+        let swatch = Hsla::from(Rgba {
+            r: 34.0 / 255.0,
+            g: 197.0 / 255.0,
+            b: 94.0 / 255.0,
+            a: 1.0,
+        });
+        assert_eq!(hex_of(swatch), "#22c55e");
+        let shown = repicked(swatch).expect("on its bytes");
+        assert_eq!(gpui::component::Colorize::to_hex(&shown), "#22C55E");
+        assert_eq!(repicked(shown), None, "once is enough");
+        let gray = Hsla::from(Rgba {
+            r: 0.6,
+            g: 0.6,
+            b: 0.6,
+            a: 1.0,
+        });
+        assert_eq!(repicked(gray), None, "a gray keeps the hue it had");
+        // What the picker itself shows agrees on every byte.
+        for b in 0..=255u8 {
+            let hex = format!("#{b:02x}{:02x}{:02x}", 255 - b, b / 2);
+            let color = hex_color(&hex).expect("a color");
+            assert_eq!(hex_of(color), hex);
+            let shown = gpui::component::Colorize::to_hex(&color);
+            assert_eq!(shown.to_ascii_lowercase(), hex);
+        }
+    }
 
     #[test]
     fn xterm_palette_has_cube_and_grays() {

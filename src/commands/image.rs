@@ -51,13 +51,13 @@ Relative paths are relative to the current directory. URLs are not loaded."
     fn run(
         &self,
         _plugin: &GuiPlugin,
-        _engine: &EngineInterface,
+        engine: &EngineInterface,
         call: &EvaluatedCall,
         input: PipelineData,
     ) -> Result<PipelineData, LabeledError> {
         let (path, source) = text_and_source(call)?;
         let mut build = Build::new(call, input, "image", Kind::Image { path })?;
         build.widget.source = source;
-        build.finish()
+        build.finish(engine)
     }
 }

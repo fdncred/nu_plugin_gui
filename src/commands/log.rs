@@ -40,17 +40,24 @@ two commands. To keep a log growing, return new lines from `gui run --refresh`, 
     }
 
     fn examples(&self) -> Vec<Example<'_>> {
-        vec![Example {
-            example: "gui log --id log | gui run --refresh 1sec {|s| {action: update, values: {log: ($s.values.log? | default [] | append (date now | format date '%T'))}} }",
-            description: "A clock that logs a line a second.",
-            result: None,
-        }]
+        vec![
+            Example {
+                example: "^tail -f app.log | gui log | gui run",
+                description: "Follow a file: each line shows as tail prints it.",
+                result: None,
+            },
+            Example {
+                example: "gui log --id log | gui run --refresh 1sec {|s| {action: update, values: {log: ($s.values.log? | default [] | append (date now | format date '%T'))}} }",
+                description: "A clock that logs a line a second.",
+                result: None,
+            },
+        ]
     }
 
     fn run(
         &self,
         _plugin: &GuiPlugin,
-        _engine: &EngineInterface,
+        engine: &EngineInterface,
         call: &EvaluatedCall,
         input: PipelineData,
     ) -> Result<PipelineData, LabeledError> {
@@ -61,6 +68,6 @@ two commands. To keep a log growing, return new lines from `gui run --refresh`, 
         )?;
         let mut build = Build::new(call, input, "log", Kind::Log { max_lines })?;
         build.widget.source = closure_arg(call, 0)?;
-        build.finish()
+        build.finish(engine)
     }
 }

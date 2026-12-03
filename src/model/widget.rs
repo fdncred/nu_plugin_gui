@@ -8,6 +8,8 @@ use nu_protocol::engine::Closure;
 use nu_protocol::{ShellError, Span, Value};
 use serde::{Deserialize, Serialize};
 
+use super::app::StreamId;
+use super::color::WidgetColor;
 use super::size::Size;
 
 /// One widget and its children.
@@ -47,6 +49,13 @@ pub struct Widget {
     pub focus: bool,
     #[serde(default)]
     pub disabled: bool,
+    /// The `--color` of a label, button, progress bar, switch or chart.
+    #[serde(default)]
+    pub color: Option<WidgetColor>,
+    /// A stream piped into the subexpression that built this widget, kept
+    /// unread; its rows arrive in `data` while the window runs.
+    #[serde(default)]
+    pub stream: Option<StreamId>,
 }
 
 impl Widget {
@@ -64,6 +73,8 @@ impl Widget {
             layout: Layout::default(),
             focus: false,
             disabled: false,
+            color: None,
+            stream: None,
         }
     }
 
@@ -216,6 +227,9 @@ pub enum Kind {
     Radio(ChoiceOptions),
     Select(ChoiceOptions),
     Slider(SliderOptions),
+    Number(NumberOptions),
+    Date(DateOptions),
+    Color(ColorOptions),
     Search(SearchOptions),
 
     // Data.
@@ -254,12 +268,24 @@ impl Kind {
             Kind::Radio(_) => "radio",
             Kind::Select(_) => "select",
             Kind::Slider(_) => "slider",
+            Kind::Number(_) => "number",
+            Kind::Date(_) => "date",
+            Kind::Color(_) => "color",
             Kind::Search(_) => "search",
             Kind::Table(_) => "table",
             Kind::Tree(_) => "tree",
             Kind::List(_) => "list",
             Kind::Menu { .. } => "menu",
         }
+    }
+
+    /// Builders that show text, which read a byte stream piped into them
+    /// whole rather than as lines.
+    pub fn reads_text(&self) -> bool {
+        matches!(
+            self,
+            Kind::Label(_) | Kind::Markdown { .. } | Kind::Preview { .. } | Kind::Image { .. }
+        )
     }
 
     pub fn is_container(&self) -> bool {
@@ -342,8 +368,6 @@ pub struct LabelOptions {
     pub size: TextSize,
     pub bold: bool,
     pub muted: bool,
-    /// A color name or `#rrggbb`.
-    pub color: Option<String>,
     pub placement: LabelPlacement,
 }
 
@@ -465,6 +489,38 @@ pub struct SliderOptions {
     pub label: Option<String>,
 }
 
+/// `gui number`: a number typed or stepped with `-` and `+`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NumberOptions {
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+    /// How far `-` and `+` move it.
+    pub step: f64,
+    pub value: Option<f64>,
+    /// Every number the flags gave was an int, so the value is reported as
+    /// an int and the field takes no decimal point.
+    pub ints: bool,
+    pub placeholder: Option<String>,
+    pub label: Option<String>,
+}
+
+/// `gui date`: a day picked from a calendar.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DateOptions {
+    /// The starting date, a Nushell date.
+    pub value: Option<Value>,
+    pub placeholder: Option<String>,
+    pub label: Option<String>,
+}
+
+/// `gui color`: a color picked from a palette or typed as hex.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ColorOptions {
+    /// The starting color, as [`super::pickers::hex`] spells it.
+    pub value: Option<String>,
+    pub label: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SearchOptions {
     pub placeholder: Option<String>,
@@ -481,6 +537,10 @@ pub struct TableOptions {
     pub multi: bool,
     pub index: bool,
     pub title: Option<String>,
+    /// The columns that hold file paths, drawn in their `LS_COLORS`, when
+    /// pipeline metadata can't say (`--paths`).
+    #[serde(default)]
+    pub paths: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -1,7 +1,7 @@
 use nu_plugin::{EngineInterface, EvaluatedCall, PluginCommand};
 use nu_protocol::{Example, LabeledError, PipelineData, Signature, SyntaxShape};
 
-use super::{Build, builder, closure_flag, hook_flag, input_flags};
+use super::{Build, builder, closure_flag, color_flag, hook_flag, input_flags};
 use crate::GuiPlugin;
 use crate::model::Kind;
 
@@ -21,9 +21,12 @@ impl PluginCommand for GuiSwitch {
 
     fn signature(&self) -> Signature {
         hook_flag(
-            input_flags(builder("gui switch"))
-                .required("label", SyntaxShape::String, "Text beside the switch.")
-                .switch("checked", "Start switched on.", Some('c')),
+            color_flag(
+                input_flags(builder("gui switch"))
+                    .required("label", SyntaxShape::String, "Text beside the switch.")
+                    .switch("checked", "Start switched on.", Some('c')),
+                "Color when on",
+            ),
             "on-change",
             "Hook run when the switch is flipped.",
         )
@@ -40,7 +43,7 @@ impl PluginCommand for GuiSwitch {
     fn run(
         &self,
         _plugin: &GuiPlugin,
-        _engine: &EngineInterface,
+        engine: &EngineInterface,
         call: &EvaluatedCall,
         input: PipelineData,
     ) -> Result<PipelineData, LabeledError> {
@@ -50,6 +53,6 @@ impl PluginCommand for GuiSwitch {
         };
         let mut build = Build::new(call, input, "switch", kind)?;
         build.widget.hooks.on_change = closure_flag(call, "on-change")?;
-        build.finish()
+        build.finish(engine)
     }
 }

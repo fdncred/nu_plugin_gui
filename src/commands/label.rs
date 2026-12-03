@@ -1,7 +1,7 @@
 use nu_plugin::{EngineInterface, EvaluatedCall, PluginCommand};
 use nu_protocol::{Example, LabeledError, PipelineData, Signature, SyntaxShape};
 
-use super::{Build, builder, data_flags, text_and_source, text_or_source};
+use super::{Build, builder, color_flag, data_flags, text_and_source, text_or_source};
 use crate::GuiPlugin;
 use crate::model::Kind;
 use crate::model::widget::{LabelOptions, LabelPlacement, TextSize};
@@ -26,7 +26,7 @@ the --from widget's current value. A hook can change it with {action: update, va
     }
 
     fn signature(&self) -> Signature {
-        text_or_source(
+        let sig = text_or_source(
             data_flags(builder("gui label")),
             "text",
             "The text to show, or a closure that computes it.",
@@ -45,13 +45,8 @@ the --from widget's current value. A hook can change it with {action: update, va
             Some('s'),
         )
         .switch("bold", "Bold text.", Some('b'))
-        .switch("muted", "Dimmed text.", Some('m'))
-        .named(
-            "color",
-            SyntaxShape::String,
-            "Text color: a name (red, green, blue, ...) or '#rrggbb'.",
-            None,
-        )
+        .switch("muted", "Dimmed text.", Some('m'));
+        color_flag(sig, "Text color")
     }
 
     fn examples(&self) -> Vec<Example<'_>> {
@@ -77,7 +72,7 @@ the --from widget's current value. A hook can change it with {action: update, va
     fn run(
         &self,
         _plugin: &GuiPlugin,
-        _engine: &EngineInterface,
+        engine: &EngineInterface,
         call: &EvaluatedCall,
         input: PipelineData,
     ) -> Result<PipelineData, LabeledError> {
@@ -98,11 +93,10 @@ the --from widget's current value. A hook can change it with {action: update, va
             size,
             bold: call.has_flag("bold")?,
             muted: call.has_flag("muted")?,
-            color: call.get_flag("color")?,
             placement,
         };
         let mut build = Build::new(call, input, "label", Kind::Label(opts))?;
         build.widget.source = source;
-        build.finish()
+        build.finish(engine)
     }
 }

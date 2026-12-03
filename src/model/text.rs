@@ -6,12 +6,17 @@ use std::path::{Path, PathBuf};
 use nu_protocol::{Config, Record, Span, Value};
 
 /// One-line text for a value: strings as-is, nested values abbreviated
-/// (`[list 3 items]`), everything else as `to text` would print it.
+/// (`[list 3 items]`) and dates as `table` shows them, everything else as
+/// `to text` would print it.
 pub fn cell_text(value: &Value, config: &Config) -> String {
     match value {
         Value::String { val, .. } => val.clone(),
         Value::Nothing { .. } => String::new(),
-        Value::Record { .. } | Value::List { .. } => value.to_abbreviated_string(config),
+        // Dates take `datetime_format.table`, or read as "2 days ago", as
+        // `table` shows them.
+        Value::Record { .. } | Value::List { .. } | Value::Date { .. } => {
+            value.to_abbreviated_string(config)
+        }
         other => other.to_expanded_string(", ", config),
     }
 }
@@ -96,17 +101,18 @@ pub fn cell<'a>(row: &'a Value, column: &str) -> Option<&'a Value> {
 /// The text an item of a select, radio or list shows: its `--display`
 /// column, or the item itself.
 pub fn item_text(item: &Value, display: Option<&str>, config: &Config) -> String {
+    item_value(item, display)
+        .map(|v| cell_text(v, config))
+        .unwrap_or_default()
+}
+
+/// The value an item of a list, select or radio shows: its `display`
+/// column, a record's first column, or the item itself.
+pub fn item_value<'a>(item: &'a Value, display: Option<&str>) -> Option<&'a Value> {
     match (display, item) {
-        (Some(col), Value::Record { val, .. }) => val
-            .get(col)
-            .map(|v| cell_text(v, config))
-            .unwrap_or_default(),
-        (None, Value::Record { val, .. }) => val
-            .values()
-            .next()
-            .map(|v| cell_text(v, config))
-            .unwrap_or_default(),
-        _ => cell_text(item, config),
+        (Some(col), Value::Record { val, .. }) => val.get(col),
+        (None, Value::Record { val, .. }) => val.values().next(),
+        _ => Some(item),
     }
 }
 

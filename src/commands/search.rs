@@ -63,7 +63,7 @@ ignores case unless --case-sensitive. Without --for it filters every table, tree
     fn run(
         &self,
         _plugin: &GuiPlugin,
-        _engine: &EngineInterface,
+        engine: &EngineInterface,
         call: &EvaluatedCall,
         input: PipelineData,
     ) -> Result<PipelineData, LabeledError> {
@@ -75,6 +75,6 @@ ignores case unless --case-sensitive. Without --for it filters every table, tree
         };
         let mut build = Build::new(call, input, "search", Kind::Search(opts))?;
         build.widget.hooks.on_change = closure_flag(call, "on-change")?;
-        build.finish()
+        build.finish(engine)
     }
 }

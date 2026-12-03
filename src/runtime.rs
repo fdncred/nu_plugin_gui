@@ -30,7 +30,9 @@ use nu_protocol::{LabeledError, PipelineData, ShellError, Span, Spanned, Value};
 
 use crate::model::Session;
 use crate::model::theme::ThemeChoice;
+use crate::stream::Readers;
 use crate::term::{Output, TermEvent, TermMessage, Terminal, View};
+use crate::ui::theme_colors::ThemeColors;
 
 /// What the window should look like.
 #[derive(Debug, Clone)]
@@ -53,6 +55,11 @@ pub struct WindowSettings {
     pub settings_button: bool,
     /// Render the window to this PNG and close it.
     pub snapshot: Option<PathBuf>,
+    /// The key that opens and closes the inspector, as `gui bind` writes
+    /// keys.
+    pub inspector_key: String,
+    /// Theme colors set in place of the theme's own.
+    pub colors: ThemeColors,
 }
 
 /// A window to open.
@@ -60,6 +67,8 @@ pub struct Launch {
     /// Unique per `gui run`, so the call thread can ask for this window to close.
     pub token: u64,
     pub session: Session,
+    /// The streams piped into the GUI, read while the window is open.
+    pub readers: Readers,
     pub settings: WindowSettings,
     /// Requests back to the `gui run` call thread.
     pub calls: mpsc::Sender<CallRequest>,
@@ -120,6 +129,12 @@ pub enum CallRequest {
         source: String,
         reply: oneshot::Sender<Result<String, CallError>>,
     },
+    /// Run `color_config` closures, each with its value as `$in`. The reply
+    /// has one answer per pair, `None` where the closure failed.
+    Colors {
+        asks: Vec<(Closure, Value)>,
+        reply: oneshot::Sender<Vec<Option<Value>>>,
+    },
     /// The window closed; this is the record `gui run` returns.
     Done(Value),
     /// The window could not be opened.
@@ -158,6 +173,7 @@ fn send_ui(message: UiMessage) -> Result<(), String> {
 pub fn run_window(
     engine: &EngineInterface,
     session: Session,
+    readers: Readers,
     settings: WindowSettings,
     terminal: Option<(u64, Terminal)>,
     span: Span,
@@ -190,6 +206,7 @@ pub fn run_window(
     let launch = Launch {
         token,
         session,
+        readers,
         settings,
         calls: calls_tx,
         term,
@@ -216,6 +233,13 @@ pub fn run_window(
                 if !reply.is_canceled() {
                     let _ = reply.send(nu_highlight(engine, source, span));
                 }
+            }
+            Ok(CallRequest::Colors { asks, reply }) => {
+                let answers = asks
+                    .into_iter()
+                    .map(|(closure, value)| eval(engine, closure, value, span).ok())
+                    .collect();
+                let _ = reply.send(answers);
             }
             Ok(CallRequest::Done(result)) => return Ok(result),
             Ok(CallRequest::Failed(msg)) => {

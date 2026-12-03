@@ -4,7 +4,9 @@ use std::collections::{HashMap, HashSet};
 
 use nu_protocol::engine::Closure;
 use nu_protocol::shell_error::generic::GenericError;
-use nu_protocol::{CustomValue, PipelineData, Record, ShellError, Span, Type, Value};
+use nu_protocol::{
+    CustomValue, ListStream, PipelineData, Record, ShellError, Signals, Span, Type, Value,
+};
 use serde::{Deserialize, Serialize};
 
 use super::hooks::MarkdownPage;
@@ -13,11 +15,49 @@ use super::widget::{Kind, Widget};
 /// Type name of the custom value, as `describe` shows it.
 pub const TYPE_NAME: &str = "gui";
 
-/// Most rows a builder collects from a list stream. Rows past it are dropped
-/// without a warning, so `1.. | gui table` returns instead of reading
-/// forever. A slow or endless stream (`^tail -f x | gui log`) still blocks the
-/// builder until it ends, and byte streams are read whole.
+/// Most rows a window keeps from a stream, or takes from a range: the
+/// newest of a stream, the first of a range, so `1.. | gui table` returns.
 pub const MAX_ROWS: usize = 100_000;
+
+/// Drop the oldest rows once there are more than `cap`, an eighth of `cap`
+/// at a time, so a list at the cap isn't shifted on every new row. What
+/// stays depends only on how many rows arrived, not on how they were
+/// batched, so `gui run` and `gui debug` keep the same rows.
+///
+/// # Returns
+///
+/// How many rows were dropped.
+pub fn trim_front(rows: &mut Vec<Value>, cap: usize) -> usize {
+    let batch = (cap / 8).max(1);
+    let over = rows.len().saturating_sub(cap);
+    let dropped = over - over % batch;
+    rows.drain(..dropped);
+    dropped
+}
+
+/// Names a stream a builder kept unread (see [`crate::stream`]).
+///
+/// `process` tells plugin processes apart, so a `gui` value kept in a
+/// variable across a plugin restart can't name another value's stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct StreamId {
+    process: u64,
+    n: u64,
+}
+
+impl StreamId {
+    /// The `n`th stream this plugin process kept.
+    pub fn new(n: u64) -> Self {
+        static PROCESS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let process = *PROCESS.get_or_init(|| {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos() as u64);
+            nanos ^ u64::from(std::process::id())
+        });
+        Self { process, n }
+    }
+}
 
 /// The `gui` type in signatures.
 pub fn gui_type() -> Type {
@@ -51,6 +91,10 @@ pub struct GuiApp {
     /// `gui panel`. Hooks change it from then on.
     #[serde(default)]
     pub panel: Option<MarkdownPage>,
+    /// The stream piped into the first builder, kept unread for `gui run`,
+    /// which shows it as the shared data.
+    #[serde(default)]
+    pub stream: Option<StreamId>,
 }
 
 impl Default for GuiApp {
@@ -67,16 +111,32 @@ impl GuiApp {
             path_columns: Vec::new(),
             binds: Vec::new(),
             panel: None,
+            stream: None,
         }
     }
 
     /// The `gui` value a builder extends: the piped one, or a new one that
     /// holds the piped data.
     ///
-    /// Plugin custom values are serialized between calls, so a stream can't
-    /// ride along unread the way it does in `tui`. A builder collects its
-    /// input instead, stopping after [`MAX_ROWS`] rows.
-    pub fn from_input(input: PipelineData, span: Span) -> Result<Self, ShellError> {
+    /// A list stream isn't read: it comes back for the caller to keep (see
+    /// [`crate::stream`]), and a byte stream comes back as a stream of its
+    /// lines, unless `text` asks for it whole.
+    ///
+    /// # Arguments
+    ///
+    /// * `input` - what was piped in
+    /// * `text` - read a byte stream whole, as one string: for builders that
+    ///   show text (`gui markdown`, `gui label`, ...)
+    /// * `span` - the call's span
+    ///
+    /// # Errors
+    ///
+    /// When a byte stream read whole fails.
+    pub fn from_input(
+        input: PipelineData,
+        text: bool,
+        span: Span,
+    ) -> Result<(Self, Option<ListStream>), ShellError> {
         let mut app = Self::new();
         if let Some(meta) = input.metadata_ref() {
             app.path_columns = meta.path_columns.clone();
@@ -85,7 +145,7 @@ impl GuiApp {
             PipelineData::Empty => {}
             PipelineData::Value(value, _) => {
                 if let Some(piped) = Self::from_value(&value) {
-                    return Ok(piped.clone());
+                    return Ok((piped.clone(), None));
                 }
                 if let Value::Range { val, .. } = &value {
                     let rows: Vec<Value> = val
@@ -98,20 +158,39 @@ impl GuiApp {
                     app.data = value;
                 }
             }
+            // Its rows arrive in this list while the window runs.
             PipelineData::ListStream(stream, _) => {
-                let rows: Vec<Value> = stream.into_iter().take(MAX_ROWS).collect();
-                if let [only] = rows.as_slice()
-                    && let Some(piped) = Self::from_value(only)
-                {
-                    return Ok(piped.clone());
-                }
-                app.data = Value::list(rows, span);
+                app.data = Value::list(Vec::new(), span);
+                return Ok((app, Some(stream)));
+            }
+            PipelineData::ByteStream(stream, _) if !text => {
+                app.data = Value::list(Vec::new(), span);
+                let lines = stream.lines().map(|lines| {
+                    let rows = lines
+                        .map_while(Result::ok)
+                        .map(move |line| Value::string(line, span));
+                    ListStream::new(rows, span, Signals::empty())
+                });
+                return Ok((app, lines));
             }
             stream @ PipelineData::ByteStream(..) => {
                 app.data = stream.into_value(span)?;
             }
         }
-        Ok(app)
+        Ok((app, None))
+    }
+
+    /// The kept streams this value names, its own and its widgets'.
+    pub fn stream_ids(&self) -> Vec<StreamId> {
+        let mut ids: Vec<StreamId> = self.stream.into_iter().collect();
+        for w in self.iter() {
+            if let Some(id) = w.stream
+                && !ids.contains(&id)
+            {
+                ids.push(id);
+            }
+        }
+        ids
     }
 
     /// Downcast a `gui` custom value.
@@ -274,6 +353,7 @@ impl GuiApp {
                 for root in &mut widgets {
                     if root.data.is_none() && root.source.is_none() && root.from.is_none() {
                         root.set_data(child.data.clone(), child.path_columns.clone());
+                        root.stream = child.stream;
                         bound = true;
                     }
                 }
@@ -441,6 +521,12 @@ impl CustomValue for GuiApp {
         Ok(self.base_value(span))
     }
 
+    /// A value naming kept streams tells the plugin when the engine drops
+    /// it, so the streams can go (see [`crate::stream`]).
+    fn notify_plugin_on_drop(&self) -> bool {
+        !self.stream_ids().is_empty()
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
@@ -457,6 +543,19 @@ mod tests {
 
     fn table(id: &str, auto: bool) -> Widget {
         Widget::new(id.into(), auto, Kind::Table(TableOptions::default()))
+    }
+
+    #[test]
+    fn trimming_drops_the_oldest_an_eighth_at_a_time() {
+        let ints = |n: i64| (0..n).map(Value::test_int).collect::<Vec<_>>();
+        let mut rows = ints(10);
+        assert_eq!(trim_front(&mut rows, 8), 2, "one batch of 1");
+        assert_eq!(rows.first(), Some(&Value::test_int(2)));
+
+        let mut rows = ints(20);
+        assert_eq!(trim_front(&mut rows, 16), 4, "two batches of 2");
+        let mut rows = ints(17);
+        assert_eq!(trim_front(&mut rows, 16), 0, "less than a batch over");
     }
 
     #[test]

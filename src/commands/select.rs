@@ -54,7 +54,7 @@ one of many."
     fn run(
         &self,
         _plugin: &GuiPlugin,
-        _engine: &EngineInterface,
+        engine: &EngineInterface,
         call: &EvaluatedCall,
         input: PipelineData,
     ) -> Result<PipelineData, LabeledError> {
@@ -62,6 +62,6 @@ one of many."
         opts.placeholder = call.get_flag("placeholder")?;
         let mut build = Build::new(call, input, "select", Kind::Select(opts))?;
         build.widget.hooks.on_change = closure_flag(call, "on-change")?;
-        build.finish()
+        build.finish(engine)
     }
 }

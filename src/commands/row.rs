@@ -50,7 +50,7 @@ labels and other controls keep their natural size. --width on a child overrides 
     fn run(
         &self,
         _plugin: &GuiPlugin,
-        _engine: &EngineInterface,
+        engine: &EngineInterface,
         call: &EvaluatedCall,
         input: PipelineData,
     ) -> Result<PipelineData, LabeledError> {
@@ -58,6 +58,6 @@ labels and other controls keep their natural size. --width on a child overrides 
         let kind = Kind::Row {
             gap: gap.map(|g| g as f32),
         };
-        Build::container(call, input, "row", 0, kind)?.finish()
+        Build::container(call, input, "row", 0, kind)?.finish(engine)
     }
 }

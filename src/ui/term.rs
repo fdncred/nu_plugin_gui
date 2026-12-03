@@ -418,6 +418,7 @@ fn modifiers(mods: Mods) -> Modifiers {
         control: mods.ctrl,
         alt: mods.alt,
         shift: mods.shift,
+        platform: mods.platform,
         ..Modifiers::default()
     }
 }

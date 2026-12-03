@@ -84,7 +84,7 @@ as colors."
     fn run(
         &self,
         _plugin: &GuiPlugin,
-        _engine: &EngineInterface,
+        engine: &EngineInterface,
         call: &EvaluatedCall,
         input: PipelineData,
     ) -> Result<PipelineData, LabeledError> {
@@ -99,6 +99,6 @@ as colors."
         };
         let mut build = Build::new(call, input, "preview", kind)?;
         build.widget.source = closure_arg(call, 0)?;
-        build.finish()
+        build.finish(engine)
     }
 }

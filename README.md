@@ -77,7 +77,8 @@ The terminal has to show kitty graphics, as kitty, Ghostty, WezTerm, iTerm2 and 
 - The GUI fills the terminal and resizes with it, so `--size` doesn't apply.
 - With the `system` theme, the GUI goes dark or light to match the terminal's background, if the terminal reports it.
 - A terminal that reports the mouse in pixels gets exact clicks. Other terminals report a cell, and the click lands in the middle of it.
-- Terminals don't pass Cmd chords to the program inside them. Bind Ctrl chords for anything that has to work in both places.
+- Cmd chords reach the GUI only from a terminal with the kitty keyboard protocol, such as Rex, kitty or Ghostty, and only the ones the terminal doesn't keep for itself. Bind Ctrl chords for anything that has to work everywhere.
+- Inside tmux the GUI draws sixel, so tmux has to be built with sixel and the terminal outside it has to show sixel.
 - A hook that prints draws over the GUI.
 
 ## Commands
@@ -96,7 +97,7 @@ The terminal has to show kitty graphics, as kitty, Ghostty, WezTerm, iTerm2 and 
 | `gui box` | A titled, outlined group |
 | `gui form` | Inputs as labelled rows |
 | `gui label` | Text. `--titlebar` sets the window title and `--status` fills the status bar |
-| `gui markdown` | Rendered Markdown |
+| `gui markdown` | Rendered Markdown. The rows `open README.md` gives show as the file's Markdown |
 | `gui image` | An image file |
 | `gui progress` | A progress bar |
 | `gui separator` | A dividing line with an optional caption |
@@ -106,11 +107,16 @@ The terminal has to show kitty graphics, as kitty, Ghostty, WezTerm, iTerm2 and 
 | `gui button` | A button that runs a hook |
 | `gui textbox` | A text field. `--rows` makes it multi-line, `--password` hides it |
 | `gui checkbox`, `gui switch`, `gui radio`, `gui slider` | A checkbox, a toggle switch, radio buttons, a slider |
+| `gui number` | A number field with `-` and `+` buttons. Its value is an int when every number given to it is one, `null` while empty, and never past `--min` or `--max` |
+| `gui date` | A date field that opens a calendar. A picked day is local midnight on it, as `'2026-12-03' \| into datetime` gives |
+| `gui color` | A color field that opens a palette, sliders and a hex field. Its value is `'#rrggbb'`, or `'#rrggbbaa'` when it isn't opaque |
 | `gui select` | A dropdown with a search box |
 | `gui search` | A box that filters tables, trees, lists and logs as you type |
-| `gui table` | A table with sortable columns that fill its width. A sort, and widths you drag, stay when new rows arrive. `--multi` adds check boxes |
+| `gui table` | A table with columns that fill its width. When they don't fit, the widest are cut to one width, no narrower than 120 pixels, and their text ends in `…`; past that it scrolls sideways. Click a header to sort by it, again to reverse, a third time to unsort. A sort, and widths you drag, stay when new rows arrive. `--multi` adds check boxes. `--paths` names the columns that hold file paths, for rows that come without `ls`'s metadata |
 | `gui tree` | Nested data, or a directory with `--walk` |
 | `gui list` | Items to pick one or several from |
+
+`gui label`, `gui button`, `gui progress`, `gui switch` and `gui chart` take `--color`, a name (red, green, blue, yellow, magenta, cyan, primary, danger, success, warning, info, muted, foreground, white, black) or `'#rrggbb'`. Names follow the theme. A button's color tints it in place of `--variant`, and a chart's colors its bars, line or area.
 
 Every builder takes `--id`, `--focus`, `--width` and `--height`. A size is pixels like `200`, a percent like `'30%'`, or a share of the free space like `'1fr'`. Tables, trees, previews, charts and containers stretch to fill, and the other widgets keep their natural size.
 
@@ -131,6 +137,19 @@ A preview without `--from` follows the first table, tree or list. Closures run i
 gui textbox --id name | gui label --from name {|n| $'Hello, ($n)!' } | gui run
 ```
 
+### Streams
+
+A builder doesn't read a stream piped into it. It keeps the stream and returns at once, and `gui run` shows each row as it arrives, so a table or log grows while the window is open:
+
+```nu
+^tail -f app.log | gui log | gui run
+1.. | each {|i| sleep 1sec; {tick: $i, at: (date now)} } | gui table | gui run
+```
+
+Command output arrives a line at a time. A label, markdown, preview or image reads it whole instead, since it shows one value. A widget keeps the newest 100,000 rows; past that the oldest go, 12,500 at a time, and a highlighted row stays highlighted while it's still there. Rows that arrive move a log to its end.
+
+A stream is read once. Show a `gui` value that keeps one in a second window, and that window replays the rows the first one read, if the stream had ended; if it hadn't, the rows are gone with it. Closing the window stops reading, but a plugin can't stop the command producing the stream. The shell waits for it as it does at the end of any pipeline: `^tail -f` exits the next time it writes after the window closed, or when you press Ctrl-C. A hook that replaces the pipeline data with a list gets the stream's rows added to it, and any other value is replaced by the next rows. `gui debug` reads its streams for up to 5 seconds before it replays its events, and its `live` column says whether one was still going.
+
 ## Hooks
 
 Buttons, `--on-change`, `--on-select`, `--on-submit`, `gui bind`, menu items and the `gui run --refresh` hook all work the same way. The hook gets the state record as `$in`, and as its first parameter if it declares one. What it returns decides what happens:
@@ -142,11 +161,12 @@ Buttons, `--on-change`, `--on-select`, `--on-submit`, `gui bind`, menu items and
 | `{action: quit}` | Closes the window |
 | `{action: update, values?: {id: value}, data?: any, title?: string, theme?: light\|dark\|system}` | Sets widget values, replaces the pipeline data, retitles the window, switches the theme. It can also carry the fields in the next table |
 | `{action: notify, message: string, level?: info\|success\|warning\|error}` | Shows a toast. It can carry every field `update` takes |
+| `{action: confirm, message: string, title?: string}` | Asks OK or Cancel, then runs the same hook again with the answer (below) |
 | anything else | Replaces the pipeline data, so every widget showing it redraws |
 
 | Update field | Effect |
 | --- | --- |
-| `select: {id: index}` | Highlights that row of a table or list, or that item of a select or radio, and scrolls it into view. `null` clears a table's or list's highlight. The widget's `--on-select` hook runs as if you had picked it |
+| `select: {id: index}` | Highlights that row of a table or list, or that item of a select or radio, and scrolls it into view. The index is the row's place in the data, wherever a sort or search shows it. `{position: n}` picks the row shown at that place instead, the last one when `n` is past the end, so `{position: ($s.values.t.position + 1)}` steps down a sorted table. `null` clears a table's or list's highlight. The widget's `--on-select` hook runs as if you had picked it |
 | `scroll: {id: line}` | Scrolls a preview so that line, counted from 1, is in the middle, or at the top when the preview wraps lines (no `--line-numbers`) |
 | `focus: id` | Moves the keyboard focus to that widget |
 | `dialog: {title?: string, markdown: string}` | Opens a dialog showing the Markdown. Esc or its close button shuts it |
@@ -163,7 +183,19 @@ gui label 0 --id count --size h1
 | gui run
 ```
 
-Through `values`, a textbox, search or label takes new text, a checkbox or switch a bool, and a slider or progress bar a number. A radio, select or list takes the item or its index, and a tab shows its page when given `true`. A table, tree, log, chart or preview takes the value as new data.
+A hook that asks with `confirm` runs again once you answer. Its event that time is `{id, kind: confirm, value: bool, message}`, where `value` is true for OK and false for Cancel or Esc, `id` is the widget whose event asked, and `message` is the question, so one hook can ask more than one:
+
+```nu
+gui button Delete {|s|
+    if $s.event.kind == confirm {
+        if $s.event.value { rm notes.txt; {action: notify, message: 'Deleted'} }
+    } else {
+        {action: confirm, title: Delete, message: 'Delete notes.txt?'}
+    }
+} | gui run
+```
+
+Through `values`, a textbox, search or label takes new text, a checkbox or switch a bool, a slider, number or progress bar a number, a date picker a date or `'YYYY-MM-DD'`, and a color picker `'#rrggbb'`. A radio, select or list takes the item or its index, and a tab shows its page when given `true`. A table, tree, log, chart or preview takes the value as new data.
 
 ## The state record
 
@@ -172,7 +204,7 @@ Hooks get this record and `gui run` returns it:
 | Field | Holds |
 | --- | --- |
 | `action` | `running` inside a hook, `submit` or `quit` once the window has closed |
-| `event` | Inside a hook, `{id, kind, value}` for what fired it |
+| `event` | Inside a hook, `{id, kind, value}` for what fired it; an answer to `confirm` adds `message` |
 | `focused` | The id of the widget used last |
 | `selected` | What was submitted, or the selection of the table, tree, list, select or radio used last |
 | `page` | The page of the first tab bar, if there is one |
@@ -187,25 +219,25 @@ Hooks get this record and `gui run` returns it:
 | checkbox, switch | true or false |
 | slider | a number, an int when every bound is an int |
 | radio, select | the chosen item, or its index with `--index` |
-| table, list | `{index, row}`, plus `checked` with `--multi` |
+| table, list | `{index, row, position, shown}`, plus `checked` with `--multi`. `index` is the row's place in the data, `position` its place on screen after sorting and searching, and `shown` how many rows show |
 | tree | `{path, value}` of the highlighted node |
 | label, markdown | the text shown |
 | progress | the fill, from 0 to 1 |
 | log | the lines |
 | tab | true while its page shows |
 
-Enter in a one-line textbox submits the window with its text. So does a double-click or Enter on a table or list row, which submits the ticked rows with `--multi`, or the highlighted row when none are ticked. An `--on-submit` hook replaces all of that.
+Enter in a one-line textbox submits the window with its text, and Enter in a number field with its number. So does a double-click or Enter on a table or list row, which submits the ticked rows with `--multi`, or the highlighted row when none are ticked. An `--on-submit` hook replaces all of that.
 
-Ticking a box also highlights its row, so one click runs `--on-select` twice. The first run has `event.kind` set to `check`, and its `event.value` has the up-to-date `checked` and the row highlighted before the click.
+Click a `--multi` box, or press Space on a focused table or list, to tick the highlighted row. Clicking a box gives its table or list the keyboard focus, and a double-click on a box ticks and unticks it without submitting. Ticking a box also highlights its row, so one click runs `--on-select` twice. The first run has `event.kind` set to `check`, and its `event.value` has the up-to-date `checked` and the row highlighted before the click.
 
 ## Colors
 
 The window draws data in the colors Nushell gives it in the terminal:
 
 - **File names** in `LS_COLORS`, or Nushell's own defaults when it isn't set, as `ls` colors them. That covers the columns pipeline metadata marks as paths (`ls` marks `name`) in rows piped straight in, a `name` column beside a `type` column, list items that show one of those, and every node of `gui tree --walk`. Rows from `--data`, `--items`, `--from`, a source closure or a hook have no metadata, so only the `name` beside `type` rule colors them. `$env.config.ls.use_ls_colors = false` turns it off.
-- **Values by type** in `$env.config.color_config`, as `table` draws them: table cells, the values in a data tree's `key: value` labels, and table headers in `header`. An entry that is a closure is skipped.
+- **Values by type** in `$env.config.color_config`, as `table` draws them: table cells, list items, the values in a data tree's `key: value` labels, and table headers in `header`. An entry that is a closure runs once for each distinct value, in the background: a value shows plain until its color comes back, then keeps it.
 - **Files in a preview** by their syntax, with bat's grammars and a theme that matches the window. Nushell files (`.nu`, `.nuon`) go through the shell's own `nu-highlight`.
-- **ANSI escapes** in a preview, label, log or status line, so `nu-highlight`, `ansi` and `bat --color=always` keep their colors.
+- **ANSI escapes** in a preview, label, log, status line or table cell, so `nu-highlight`, `ansi` and `bat --color=always` keep their colors. A colored cell is searched and sorted by the text it shows, and its escapes override its type's color where they set one.
 - **Code blocks** in `gui markdown`, by their fence's language.
 
 The terminal's red, green, yellow, blue, magenta and cyan come from the window's theme. Any other color that wouldn't stand out against what it's drawn on (less than 3:1 contrast) is made just dark or light enough that it does, keeping its hue, since `LS_COLORS` and `color_config` are usually picked for a dark terminal.
@@ -219,7 +251,9 @@ ps | gui split [(gui table --columns [pid name]) (gui preview {|p| $p | to nuon 
 
 ## Keys
 
-`gui bind` and menu `key` fields take chords like `cmd-s`, `ctrl+r`, `alt-shift-x`, `f5` or `escape`. `cmd` is the Command key on macOS and the Windows or Super key elsewhere. Esc, Cmd-W or Ctrl-W closes the window, as its close button does, and `gui run` returns with `action: quit`. Cmd-, or Ctrl-, opens the settings and F12 opens the inspector. A bind takes any of these first, and Esc closes an open dropdown, menu or dialog before the window.
+`gui bind` and menu `key` fields take chords like `cmd-s`, `ctrl+r`, `alt-shift-x`, `f5` or `escape`. `cmd` is the Command key on macOS and the Windows or Super key elsewhere. Esc, Cmd-W or Ctrl-W closes the window, as its close button does, and `gui run` returns with `action: quit`. Cmd-, or Ctrl-, opens the settings and F12, or the key `inspector_key` sets (see Configuration), opens the inspector. A bind takes any of these first, and Esc closes an open dropdown, menu or dialog before the window. `-` and `+` can be the key itself: `cmd--` is Cmd and minus, `ctrl++` is Ctrl and plus. Menus show their keys the way the platform writes them, such as `⌘S` on a Mac.
+
+Keys typed while a hook you started (a click, Enter, a bind, a menu item) is still running wait for it, then go where it left the focus. So `g150` Enter in `demo ir`, typed faster than `g`'s hook moves the focus, lands in the go-to box. Esc, Cmd-W and the inspector's key don't wait. After you click the text of a hook's panel, a preview or Markdown to select some, the next key goes back to the table, list or field you used before, except Cmd-C and Cmd-A (Ctrl on Linux and Windows), which stay with the text.
 
 ## Settings
 
@@ -229,11 +263,13 @@ What you pick, all but the refresh switch, is saved in `nu_plugin_gui.json` in N
 
 ## Inspector
 
-F12 docks an inspector at the right of the window, and F12 again closes it. On a Mac keyboard, hold fn for F12 unless the function keys are set to work as standard keys. While it is open, the pointer is a crosshair over the GUI, the widget under it gets a blue outline, and the top of the panel shows everything the window knows about that widget:
+F12 docks an inspector at the right of the window, and F12 again closes it. On a Mac keyboard, hold fn for F12 unless the function keys are set to work as standard keys, or set another key with `inspector_key`. With a hook's panel open too, the two share 60% of a narrow window, so the GUI keeps the rest. While it is open, the pointer is a crosshair over the GUI, the widget under it gets a blue outline, and the top of the panel shows everything the window knows about that widget:
 
 - **Widget**: its id, command, the containers it is in, every option its builder took, where its data comes from, how many rows it shows, its value as hooks see it in `values`, its selection, the widgets that follow it with `--from`, its hooks, and the GPUI control that draws it with that control's own state.
 - **Pointer**: the position in the window and in the widget, the widget's bounds, the keys held, and the last key and click. The last key is named the way `gui bind` takes it.
 - **Window**: title, size and scale, theme, fonts, `--refresh`, the focused widget, running hooks and bound keys.
+
+The first line names what the pointer is on inside the widget: a table's row and cell, such as `row 16 (position 16), column name: row 17`, a list's item or a menu bar's entry. Over an open dropdown, menu or dialog it says the pointer is there, not on the widget drawn below. A widget scrolled out of a `--scroll` container isn't found where it would be.
 
 The bottom of the panel is the event log: the events, the hooks and closures they started, and what each returned and how long it took. It shows the widget's entries, or all of them with each one's widget, and it scrolls on its own, so the panel never grows with it. Entries are numbered from when the window opened, oldest at the top. The log keeps the last 200 from the moment the window opens, so the inspector shows what led up to opening it, and a number that doesn't start at 1 means older entries have dropped off. It stays on the newest entry unless you scroll up. Drag the line between the two parts to give either more room.
 
@@ -248,22 +284,36 @@ $env.config.plugins.gui = {
     font: 'Inter'           # text font; the theme's own when unset
     mono_font: 'Menlo'      # font of previews and logs; the theme's own when unset
     settings_button: true   # false hides the settings button
+    inspector_key: f12      # the key that opens the inspector, as gui bind writes keys
+    colors: {               # theme colors in place of the theme's own
+        background: '#1e1e2e'
+        primary: {background: '#89b4fa'}   # the same as 'primary.background'
+        dark: {border: '#45475a'}          # only in the dark theme
+        light: {border: '#ccd0da'}         # only in the light theme
+    }
 }
 ```
 
 These fill in what you haven't picked in the settings. `gui run --theme`, `--font-size` and `--no-settings-button` override both for one window.
 
+`colors` takes the names gpui-component's theme files use, such as `background`, `foreground`, `border`, `primary.background`, `primary.foreground`, `table.active.background` and `list.active.background`. A nested record spells a dotted name. A color is `'#rrggbb'`, `'#rrggbbaa'` or a palette name like `'blue-500'`. A name it doesn't know, or a color it can't read, stops `gui run` with an error that points at it.
+
+Dates and file sizes print in the formats `$env.config.datetime_format` and `$env.config.filesize` set.
+
 ## Limits
 
-- A builder reads its whole input before it returns, because a plugin can't pass an unread stream on to the next command. A list stream stops at 100,000 rows without a warning. A slow or endless stream like `^tail -f log.txt | gui log` blocks until it ends, so return new data from `gui run --refresh` to keep a widget growing.
-- Values print with Nushell's default config, so dates and file sizes use the default formats. Asking the shell for its config breaks the plugin connection when the shell is newer than the plugin's crates. Colors come from `$env.config` read as a plain value, which doesn't have that problem.
+- While a `gui` value that keeps a stream is around, the plugin stays loaded, even past `$env.config.plugin_gc`'s timeout: the shell would otherwise cancel the stream. It stops as usual once the last such value is dropped.
+- A range such as `1..` isn't a stream. A builder takes its first 100,000 numbers.
+- Only date and file size formats come from `$env.config`; the rest of the shell's config (float precision, for one) stays at Nushell's defaults. The config is read as a plain value, because asking the shell for its `Config` breaks the plugin connection when the shell is newer than the plugin's crates.
 - Images load from files, not URLs.
-- Recent Nushell parses Markdown in `open README.md`. Use `open --raw README.md | gui markdown`.
+- `from md` rows without their file, such as `$text | from md | gui markdown`, lose emphasis and block quotes: the rows don't record them. Rows from `open` read their lines back from the file instead, unless a row no longer matches it.
+- Comments inside a block come out of `nu-highlight` in the block's color, not muted, as they do in a terminal.
+- `demo regex` finds each capture group by its text inside the match, so a group nested in another, or whose text appears earlier in the match, can be lit in the wrong place. Nushell has no command that gives a group's offsets.
 - `gui tree --walk` reads at most 10,000 entries.
 
 ## Demos
 
-`examples/demos.nu` has twelve utilities, from a yes-or-no question up to a system dashboard, plus smaller demos of single features. Load them with `use examples/demos.nu *`.
+`examples` has twelve utilities, from a yes-or-no question up to a system dashboard, plus smaller demos of single features, each in its own file: `demo timer` is in `examples/timer.nu`. Load one with `use examples/timer.nu *`, or every one with `use examples/demos.nu *`.
 
 <p>
   <img src="docs/screenshots/disk.png" width="49%" alt="demo disk: a chart and a table of what takes up a folder">
@@ -279,14 +329,14 @@ These fill in what you haven't picked in the settings. `gui run --theme`, `--fon
 | `demo convert 1.5 GiB` | A file size in every unit, as you type |
 | `demo env` | Environment variables, filtered, each value opened as a tree (records like `config` key by key) with the part you pick shown whole and closures as code |
 | `open --raw Cargo.toml \| demo regex` | `explore regex` rebuilt: matches and capture groups lit as you type, a quick reference, and the pattern returned |
-| `demo ir { if true { 'yes' } }` | `explore ir` rebuilt: a table of compiled code beside its source, colored as Nushell code, which scrolls to the highlighted instruction's span. `]` follows a call, closure or branch, `[` comes back, `g` jumps to an index. An inspector of every field, docked on the right, follows the highlight, and Space hides it or brings it back |
+| `demo ir { if true { 'yes' } }` | `explore ir` rebuilt: a table of compiled code, its calls and branches colored, beside its source, colored as Nushell code, which scrolls to the highlighted instruction's span. `]` follows a call, closure or branch, `[` comes back, `g` jumps to an index. An inspector of every field, docked on the right, follows the highlight, and Space hides it or brings it back |
 | `demo disk ~/Downloads` | What takes up a folder, as a chart and a table you can walk into |
 | `demo timer 25` | A countdown with Start, Stop and Reset, and a toast at zero |
 | `demo git` | Stage and unstage files with their diffs beside them |
 | `demo todo` | A to-do list kept in a nuon file |
 | `demo rename ~/Pictures` | Find-and-replace renames, plain or regex, previewed before they run |
 | `demo theme` | Every kind of control, with a switch between the light and dark themes |
-| `demo dashboard` | Memory, CPU per core, processes, disks and network, refreshing itself |
+| `demo dashboard` | Memory, CPU per core (the mean of the last 5 readings), processes, disks and network, refreshing itself |
 | `demo files`, `form`, `counter`, `clock`, `procs`, `config`, `tour` | One feature each |
 
 The twelve utilities take `--term` to draw in the terminal and `--events` to run without a window. `examples/test-demos.nu` uses `--events` to check each one:

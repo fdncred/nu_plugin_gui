@@ -83,12 +83,17 @@ impl Tty {
         Some(path)
     }
 
-    /// tmux answers for itself: it may report sixel when the terminal it
-    /// draws on has none, and it doesn't pass kitty graphics on.
+    /// Whether to send the kitty graphics queries. tmux doesn't pass kitty
+    /// graphics on, and it takes a kitty command for the window's title,
+    /// which stays after the GUI closes, so none go out inside it.
+    pub fn asks_kitty(&self) -> bool {
+        !in_tmux()
+    }
+
+    /// tmux answers device attributes for itself, so it may report sixel
+    /// when the terminal it draws on has none.
     pub fn adjust_caps(&self, caps: &mut Caps) {
-        if std::env::var_os("TMUX").is_some() {
-            caps.kitty = false;
-            caps.temp_files = false;
+        if in_tmux() {
             caps.sixel = caps.sixel && tmux_terminal_has_sixel();
         }
     }
@@ -212,6 +217,10 @@ fn window_size(file: &File) -> Result<WindowSize, String> {
 
 /// Whether the terminal tmux draws on takes sixel images, from tmux's own
 /// record of that terminal's features.
+fn in_tmux() -> bool {
+    std::env::var_os("TMUX").is_some()
+}
+
 fn tmux_terminal_has_sixel() -> bool {
     std::process::Command::new("tmux")
         .args(["display-message", "-p", "#{client_termfeatures}"])

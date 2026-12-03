@@ -74,6 +74,9 @@ pub fn widget_facts(session: &Session, id: &str) -> Vec<Fact> {
         facts.push(Fact::new("children", ids.join(", ")));
     }
     facts.extend(options(&w.kind));
+    if let Some(color) = w.color {
+        facts.push(Fact::new("--color", color.name()));
+    }
     facts.push(Fact::new("size", layout_text(w)));
     if let Some(source) = session.data_source(id) {
         facts.push(Fact::new("data", source_text(&source)));
@@ -160,7 +163,6 @@ fn options(kind: &Kind) -> Vec<Fact> {
             Fact::new("--size", format!("{:?}", o.size).to_lowercase()),
             Fact::new("--bold", yes(o.bold)),
             Fact::new("--muted", yes(o.muted)),
-            Fact::new("--color", or_none(&o.color)),
             Fact::new(
                 "placement",
                 match o.placement {
@@ -242,6 +244,30 @@ fn options(kind: &Kind) -> Vec<Fact> {
             Fact::new("--placeholder", or_none(&o.placeholder)),
             Fact::new("--horizontal", yes(o.horizontal)),
             Fact::new("--multi", yes(o.multi)),
+            Fact::new("--label", or_none(&o.label)),
+        ],
+        Kind::Number(o) => vec![
+            Fact::new("--min", number(o.min)),
+            Fact::new("--max", number(o.max)),
+            Fact::new("--step", o.step.to_string()),
+            Fact::new("--value", number(o.value)),
+            Fact::new("whole numbers", yes(o.ints)),
+            Fact::new("--placeholder", or_none(&o.placeholder)),
+            Fact::new("--label", or_none(&o.label)),
+        ],
+        Kind::Date(o) => vec![
+            Fact::new(
+                "--value",
+                o.value
+                    .as_ref()
+                    .and_then(super::pickers::day_of)
+                    .map_or_else(|| "none".into(), |(y, m, d)| format!("{y}-{m:02}-{d:02}")),
+            ),
+            Fact::new("--placeholder", or_none(&o.placeholder)),
+            Fact::new("--label", or_none(&o.label)),
+        ],
+        Kind::Color(o) => vec![
+            Fact::new("--value", or_none(&o.value)),
             Fact::new("--label", or_none(&o.label)),
         ],
         Kind::Slider(o) => vec![
@@ -361,7 +387,7 @@ fn shows_text(session: &Session, w: &Widget) -> Option<String> {
             Some(out)
         }
         Kind::Chart(_) => Some(format!("{} rows", session.rows(id).len())),
-        Kind::Tree(_) => Some(format!("{} top-level nodes", session.tree(id).len())),
+        Kind::Tree(_) => Some(format!("{} top-level nodes", session.tree(id).nodes.len())),
         Kind::Preview { .. } => Some(match session.preview_file(id) {
             Some(file) => format!("{}", file.display()),
             None => cut(&session.text(id)),
@@ -529,6 +555,11 @@ pub fn describe_event(session: &Session, event: &Event) -> String {
         Event::Check(_, row, true) => format!("tick row {row}"),
         Event::Check(_, row, false) => format!("untick row {row}"),
         Event::Page(_, page) => format!("show page {page}"),
+        Event::Sort(_, Some(sort)) if sort.descending => {
+            format!("sort by {} down", sort.column)
+        }
+        Event::Sort(_, Some(sort)) => format!("sort by {} up", sort.column),
+        Event::Sort(_, None) => "unsort".into(),
         Event::Focus(_) => "focus".into(),
         Event::Key(chord) => format!("key {chord}"),
         Event::Menu(menu, path) => match session.menu_item(menu, path) {
@@ -536,6 +567,8 @@ pub fn describe_event(session: &Session, event: &Event) -> String {
             None => "menu item".into(),
         },
         Event::Refresh => "refresh tick".into(),
+        Event::Confirm(true) => "answer OK".into(),
+        Event::Confirm(false) => "answer Cancel".into(),
         Event::Close => "close".into(),
     }
 }

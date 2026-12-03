@@ -17,6 +17,10 @@
 //!   to close it) and `vars` (entries of the hook's own record).
 //! - `{action: notify, message: string, level?: string}`: show a toast.
 //!   It may also carry everything `update` does.
+//! - `{action: confirm, message: string, title?: string}`: ask OK or
+//!   Cancel, then run the same hook again with the event
+//!   `{id, kind: confirm, value: bool, message}`, where `id` is the widget
+//!   that asked.
 //! - anything else replaces the shared data, so every widget showing the
 //!   pipeline's data redraws (the `tui` contract).
 
@@ -86,6 +90,40 @@ impl MarkdownPage {
     }
 }
 
+/// A question a hook asked with `{action: confirm}`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Question {
+    pub title: Option<String>,
+    pub message: String,
+}
+
+impl Question {
+    /// `{title, message}`, as `gui debug` shows it.
+    pub fn to_value(&self, span: Span) -> Value {
+        let mut rec = Record::new();
+        rec.push(
+            "title",
+            self.title
+                .clone()
+                .map_or_else(|| Value::nothing(span), |t| Value::string(t, span)),
+        );
+        rec.push("message", Value::string(self.message.clone(), span));
+        Value::record(rec, span)
+    }
+}
+
+/// The row a hook's `select` highlights.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowPick {
+    /// The row at this place in the widget's data, wherever a sort shows it.
+    Index(usize),
+    /// The row shown at this place, after searches and the sort. Past the
+    /// last row it is the last row.
+    Position(usize),
+    /// No row.
+    Clear,
+}
+
 /// Changes a hook asked for without closing the window.
 #[derive(Debug, Clone, Default)]
 pub struct Update {
@@ -93,8 +131,8 @@ pub struct Update {
     pub theme: Option<ThemeChoice>,
     /// Widget id and the value to give it.
     pub values: Vec<(String, Value)>,
-    /// Widget id and the row to highlight, or `None` for none.
-    pub select: Vec<(String, Option<usize>)>,
+    /// Widget id and the row to highlight.
+    pub select: Vec<(String, RowPick)>,
     /// Preview id and the line to bring into view, counted from 1.
     pub scroll: Vec<(String, usize)>,
     /// The widget to give keyboard focus.
@@ -118,6 +156,8 @@ pub enum Outcome {
     Quit,
     /// Boxed: an update is much bigger than the other outcomes.
     Update(Box<Update>),
+    /// Ask OK or Cancel, and give the answer to the same hook.
+    Confirm(Question),
     /// The hook failed; the message is shown as an error toast.
     Error(String),
 }
@@ -130,6 +170,7 @@ impl Outcome {
             Outcome::Submit(_) => "submitted the window".into(),
             Outcome::Quit => "quit the window".into(),
             Outcome::Error(message) => format!("failed: {message}"),
+            Outcome::Confirm(question) => format!("asked {:?}", question.message),
             Outcome::Update(update) => {
                 let mut parts = Vec::new();
                 if !update.values.is_empty() {
@@ -144,8 +185,9 @@ impl Outcome {
                 }
                 for (id, row) in &update.select {
                     parts.push(match row {
-                        Some(row) => format!("selected row {row} of {id}"),
-                        None => format!("cleared the selection of {id}"),
+                        RowPick::Index(row) => format!("selected row {row} of {id}"),
+                        RowPick::Position(at) => format!("selected the row shown at {at} in {id}"),
+                        RowPick::Clear => format!("cleared the selection of {id}"),
                     });
                 }
                 for (id, line) in &update.scroll {
@@ -220,6 +262,16 @@ pub fn interpret(value: Value) -> Outcome {
             Ok(update) => Outcome::Update(Box::new(update)),
             Err(message) => Outcome::Error(message),
         },
+        Some("confirm") => {
+            let text = |name: &str| val.get(name).and_then(|t| t.coerce_string().ok());
+            match text("message") {
+                Some(message) => Outcome::Confirm(Question {
+                    title: text("title"),
+                    message,
+                }),
+                None => Outcome::Error("confirm needs a message to ask".into()),
+            }
+        }
         _ => Outcome::Update(Box::new(Update {
             data: Some(value.clone()),
             ..Update::default()
@@ -238,11 +290,18 @@ fn update_fields(rec: &Record) -> Result<Update, String> {
     let values = entries(rec, "values")?;
     let select = entries(rec, "select")?
         .into_iter()
-        .map(|(id, v)| match v {
-            Value::Nothing { .. } => Ok((id, None)),
-            v => count(&v, 0)
-                .map(|row| (id.clone(), Some(row)))
-                .ok_or_else(|| format!("select.{id} is a row index or null")),
+        .map(|(id, v)| {
+            let pick = match &v {
+                Value::Nothing { .. } => Some(RowPick::Clear),
+                Value::Record { val, .. } => match (val.get("position"), val.get("index")) {
+                    (Some(at), None) => count(at, 0).map(RowPick::Position),
+                    (None, Some(row)) => count(row, 0).map(RowPick::Index),
+                    _ => None,
+                },
+                v => count(v, 0).map(RowPick::Index),
+            };
+            pick.map(|pick| (id.clone(), pick))
+                .ok_or_else(|| format!("select.{id} is a row index, {{position: n}} or null"))
         })
         .collect::<Result<_, _>>()?;
     let scroll = entries(rec, "scroll")?
@@ -380,6 +439,20 @@ mod tests {
     }
 
     #[test]
+    fn confirm_asks_its_message() {
+        let asked = interpret(record(&[
+            ("action", Value::test_string("confirm")),
+            ("message", Value::test_string("Delete it?")),
+        ]));
+        assert!(matches!(
+            asked,
+            Outcome::Confirm(Question { title: None, message }) if message == "Delete it?"
+        ));
+        let silent = interpret(record(&[("action", Value::test_string("confirm"))]));
+        assert!(matches!(silent, Outcome::Error(_)));
+    }
+
+    #[test]
     fn nothing_is_a_no_op() {
         assert!(matches!(interpret(Value::test_nothing()), Outcome::Nothing));
     }
@@ -432,7 +505,11 @@ mod tests {
             ("action", Value::test_string("update")),
             (
                 "select",
-                record(&[("t", Value::test_int(3)), ("l", Value::test_nothing())]),
+                record(&[
+                    ("t", Value::test_int(3)),
+                    ("l", Value::test_nothing()),
+                    ("s", record(&[("position", Value::test_int(2))])),
+                ]),
             ),
             ("scroll", record(&[("p", Value::test_int(12))])),
             ("focus", Value::test_string("box")),
@@ -448,7 +525,11 @@ mod tests {
         };
         assert_eq!(
             update.select,
-            vec![("t".to_string(), Some(3)), ("l".to_string(), None)]
+            vec![
+                ("t".to_string(), RowPick::Index(3)),
+                ("l".to_string(), RowPick::Clear),
+                ("s".to_string(), RowPick::Position(2)),
+            ]
         );
         assert_eq!(update.scroll, vec![("p".to_string(), 12)]);
         assert_eq!(update.focus.as_deref(), Some("box"));
@@ -467,6 +548,11 @@ mod tests {
     fn badly_shaped_update_fields_are_errors() {
         let cases = [
             ("select", record(&[("t", Value::test_int(-1))]), "row index"),
+            (
+                "select",
+                record(&[("t", record(&[("row", Value::test_int(1))]))]),
+                "position",
+            ),
             (
                 "scroll",
                 record(&[("p", Value::test_int(0))]),

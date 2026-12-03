@@ -36,13 +36,13 @@ impl PluginCommand for GuiBox {
     fn run(
         &self,
         _plugin: &GuiPlugin,
-        _engine: &EngineInterface,
+        engine: &EngineInterface,
         call: &EvaluatedCall,
         input: PipelineData,
     ) -> Result<PipelineData, LabeledError> {
         let kind = Kind::Box {
             title: call.req(0)?,
         };
-        Build::container(call, input, "box", 1, kind)?.finish()
+        Build::container(call, input, "box", 1, kind)?.finish(engine)
     }
 }

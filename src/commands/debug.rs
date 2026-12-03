@@ -4,11 +4,16 @@ use nu_protocol::{
 };
 
 use super::closure_arg;
+use std::time::{Duration, Instant};
+
 use super::run::new_session;
 use crate::GuiPlugin;
 use crate::model::drive;
 use crate::model::gui_type;
 use crate::runtime;
+
+/// How long `gui debug` reads piped streams before it replays events.
+const STREAM_WAIT: Duration = Duration::from_secs(5);
 
 /// `gui debug`: run a GUI without a window.
 pub struct GuiDebug;
@@ -26,11 +31,15 @@ impl PluginCommand for GuiDebug {
 
     fn extra_description(&self) -> &str {
         "Hooks and source closures run exactly as in `gui run`. The result is the state record \
-`gui run` would return, plus widgets (each with what it shows), notices (toasts hooks asked for) \
-and closed (whether a hook or event closed the window). Events are records: {click: id}, \
-{change: id, value: v}, {submit: id}, {select: id, index: n}, {select: id, path: 'a.b'}, \
-{check: id, index: n}, {page: tab-id, index: n}, {focus: id}, {key: 'cmd-s'}, \
-{menu: id, path: [File Save]}, {refresh: true}, {close: true}. Events after the window closes \
+`gui run` would return, plus widgets (each with what it shows), notices (toasts hooks asked for), \
+dialogs, question (a question a hook asked that awaits an answer), closed (whether a hook or \
+event closed the window) and live (whether a piped stream was still producing). Piped streams \
+are read until they end, for up to 5 seconds, before the events; each keeps its newest 100,000 \
+rows, as in `gui run`. Events are records: {click: id}, {change: id, value: v}, {submit: id}, \
+{select: id, index: n}, {select: id, path: 'a.b'}, {check: id, index: n}, \
+{sort: id, column: c, descending?: bool} (column null unsorts), {page: tab-id, index: n}, \
+{focus: id}, {key: 'cmd-s'}, {menu: id, path: [File Save]}, {refresh: true}, \
+{confirm: bool} (OK or Cancel on the question), {close: true}. Events after the window closes \
 are ignored."
     }
 
@@ -83,13 +92,23 @@ are ignored."
     ) -> Result<PipelineData, LabeledError> {
         let span = call.head;
         let refresh = closure_arg(call, 0)?;
-        let mut session = new_session(engine, call, input, refresh)?;
+        let (mut session, mut readers) = new_session(engine, call, input, refresh)?;
         let mut eval = |closure: &nu_protocol::engine::Closure, input: Value| {
             // The session shows an error as its message.
             runtime::eval(engine, closure.clone(), input, span).map_err(|err| err.to_string())
         };
-        let start = session.start();
-        drive::drain(&mut session, start, &mut eval, span)?;
+        let mut effects = session.start();
+        let until = Instant::now() + STREAM_WAIT;
+        while readers.is_live() {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            readers.poll(left, |owners, rows| {
+                effects.extend(session.append_rows(owners, rows));
+            });
+        }
+        drive::drain(&mut session, effects, &mut eval, span)?;
         let events: Vec<Value> = call.get_flag("events")?.unwrap_or_default();
         for event in &events {
             if session.is_finished() {
@@ -99,6 +118,11 @@ are ignored."
             let effects = session.handle(event);
             drive::drain(&mut session, effects, &mut eval, span)?;
         }
-        Ok(PipelineData::value(drive::debug_record(&session), None))
+        let mut record = drive::debug_record(&session);
+        if let Value::Record { val, .. } = &mut record {
+            val.to_mut()
+                .push("live", Value::bool(readers.is_live(), span));
+        }
+        Ok(PipelineData::value(record, None))
     }
 }

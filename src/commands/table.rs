@@ -42,6 +42,13 @@ given. A lone record is shown as column/value rows."
                     SyntaxShape::String,
                     "Caption above the table.",
                     None,
+                )
+                .named(
+                    "paths",
+                    SyntaxShape::List(Box::new(SyntaxShape::String)),
+                    "Columns that hold file paths, drawn in their LS_COLORS. Without it, the columns \
+pipeline metadata marks (`ls` marks name).",
+                    None,
                 ),
             "Closure that turns the --from value or the data into rows.",
         );
@@ -66,6 +73,16 @@ given. A lone record is shown as column/value rows."
                 result: None,
             },
             Example {
+                example: "1.. | each {|i| sleep 1sec; {tick: $i, at: (date now)} } | gui table | gui run",
+                description: "Rows show as a stream produces them.",
+                result: None,
+            },
+            Example {
+                example: "[[old new]; [a.txt b.txt]] | gui table --paths [old new] | gui run",
+                description: "Color file names that came without pipeline metadata.",
+                result: None,
+            },
+            Example {
                 example: "([[name size]; [a 1] [b 2]] | gui table --id t | gui debug --events [{select: t, index: 1}]).values.t.row.name",
                 description: "Highlight the second row without a window.",
                 result: Some(Value::test_string("b")),
@@ -76,7 +93,7 @@ given. A lone record is shown as column/value rows."
     fn run(
         &self,
         _plugin: &GuiPlugin,
-        _engine: &EngineInterface,
+        engine: &EngineInterface,
         call: &EvaluatedCall,
         input: PipelineData,
     ) -> Result<PipelineData, LabeledError> {
@@ -85,11 +102,12 @@ given. A lone record is shown as column/value rows."
             multi: call.has_flag("multi")?,
             index: call.has_flag("index")?,
             title: call.get_flag("title")?,
+            paths: call.get_flag("paths")?,
         };
         let mut build = Build::new(call, input, "table", Kind::Table(opts))?;
         build.widget.source = closure_arg(call, 0)?;
         build.widget.hooks.on_select = closure_flag(call, "on-select")?;
         build.widget.hooks.on_submit = closure_flag(call, "on-submit")?;
-        build.finish()
+        build.finish(engine)
     }
 }

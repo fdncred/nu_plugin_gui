@@ -54,13 +54,13 @@ is drawn inside the window, above the other widgets, on every platform."
     fn run(
         &self,
         _plugin: &GuiPlugin,
-        _engine: &EngineInterface,
+        engine: &EngineInterface,
         call: &EvaluatedCall,
         input: PipelineData,
     ) -> Result<PipelineData, LabeledError> {
         let list: Vec<Value> = call.req(0)?;
         let items = list.iter().map(menu_item).collect::<Result<Vec<_>, _>>()?;
-        Build::new(call, input, "menu", Kind::Menu { items })?.finish()
+        Build::new(call, input, "menu", Kind::Menu { items })?.finish(engine)
     }
 }
 

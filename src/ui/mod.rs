@@ -15,6 +15,7 @@ mod controls;
 mod platform;
 mod style;
 mod term;
+pub mod theme_colors;
 mod window;
 
 use std::cell::RefCell;
@@ -23,7 +24,7 @@ use std::rc::{Rc, Weak};
 
 use futures::StreamExt;
 use futures::channel::mpsc::UnboundedReceiver;
-use gpui::component::{Theme, ThemeMode};
+use gpui::component::{Theme, ThemeMode, ThemeRegistry};
 use gpui::{
     ActivationPolicy, AnyWindowHandle, App, AppContext, Global, Hsla, QuitMode, SharedString,
     TitlebarOptions, WeakEntity, WindowBounds, WindowOptions, px, size,
@@ -128,6 +129,11 @@ fn open(mut launch: Launch, platform: &HybridPlatform, windows: &Windows, cx: &m
     let in_terminal = term.is_some();
     if !in_terminal {
         cx.set_activation_policy(ActivationPolicy::Regular);
+        // Active before the window is ordered front. A window ordered front
+        // while the app is still inactive may be what Stage Manager keeps
+        // off stage, where macOS reports it hidden and GPUI draws it no
+        // frames.
+        cx.activate(true);
     } else if cx.windows().is_empty() {
         // The app starts with a Dock icon; a GUI drawn in the terminal
         // shouldn't put one there.
@@ -171,9 +177,6 @@ fn open(mut launch: Launch, platform: &HybridPlatform, windows: &Windows, cx: &m
                     term,
                 },
             );
-            if !in_terminal {
-                cx.activate(true);
-            }
         }
         Err(err) => {
             let _ = calls.send(CallRequest::Failed(format!("{err:#}")));
@@ -216,8 +219,21 @@ fn selected_row(background: Hsla, blue: Hsla, dark: bool) -> Hsla {
     background.blend(blue.opacity(if dark { 0.4 } else { 0.25 }))
 }
 
-/// Draw every window in the theme, font size and fonts of `settings`. The
-/// theme is the app's, so all open windows take them.
+/// A key as `gui bind` writes it, `normalize_chord`ed, read the way this
+/// OS's windows match keys; `None` when it isn't a key.
+pub fn parse_chord(chord: &str) -> Option<gpui::Keystroke> {
+    let os = if cfg!(target_os = "macos") {
+        gpui::OperatingSystem::Mac
+    } else if cfg!(target_os = "windows") {
+        gpui::OperatingSystem::Windows
+    } else {
+        gpui::OperatingSystem::Linux
+    };
+    gpui::Keystroke::parse_with_os(chord, os).ok()
+}
+
+/// Draw every window in the theme, font size, fonts and colors of
+/// `settings`. The theme is the app's, so all open windows take them.
 fn apply_theme(settings: &WindowSettings, cx: &mut App) {
     let mode = match settings.theme {
         ThemeChoice::Light => ThemeMode::Light,
@@ -225,19 +241,33 @@ fn apply_theme(settings: &WindowSettings, cx: &mut App) {
         ThemeChoice::System => ThemeMode::from(cx.window_appearance()),
     };
     Theme::change(mode, None, cx);
+    // From the stock theme each time, so colors an earlier window set
+    // don't stay once the config drops them.
+    let registry = ThemeRegistry::global(cx);
+    let stock = if mode.is_dark() {
+        registry.default_dark_theme()
+    } else {
+        registry.default_light_theme()
+    };
+    let config = settings.colors.over(stock, mode);
     let (text, mono) = cx
         .try_global::<DefaultFonts>()
         .map(|fonts| (fonts.text.clone(), fonts.mono.clone()))
         .unwrap_or_default();
     let font_size = settings.font_size;
     Theme::update(cx, |theme| {
+        theme.apply_config(&config);
         theme.font_size = px(font_size);
         theme.mono_font_size = px(mono_font_size(font_size));
         theme.font_family = settings.font.clone().map_or(text, SharedString::from);
         theme.mono_font_family = settings.mono_font.clone().map_or(mono, SharedString::from);
         let selected = selected_row(theme.background, theme.blue, mode.is_dark());
-        theme.table_active = selected;
-        theme.list_active = selected;
+        if !settings.colors.sets("table.active.background", mode) {
+            theme.table_active = selected;
+        }
+        if !settings.colors.sets("list.active.background", mode) {
+            theme.list_active = selected;
+        }
     });
 }
 
