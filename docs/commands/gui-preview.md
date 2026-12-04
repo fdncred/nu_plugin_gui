@@ -77,7 +77,7 @@ A preview fires no events and takes no hooks.
 
 ## Colors
 
-A file's text is colored by its syntax, with bat's grammars and a theme that matches the window. Nushell files, `.nu` and `.nuon`, are colored by the shell's own `nu-highlight`, which uses your `color_config`. A Markdown file, `.md` or `.markdown`, shows rendered as Markdown instead of as text. The text shows plain until its colors are ready, so a large file never holds up the window.
+A file's text is colored by its syntax, with bat's grammars and a theme that matches the window. Nushell files, `.nu` and `.nuon`, are colored by the shell's own `nu-highlight`, which uses your `color_config`. A Markdown file, `.md` or `.markdown`, shows rendered as Markdown instead of as text. Colors are made in the background, so a large file never holds up the window. Meanwhile the preview keeps what it showed before, and the new text appears once the lines in view are colored. If that takes longer than a tenth of a second, the text appears plain and its colors follow.
 
 Text that holds ANSI escapes, as `nu-highlight`, `ansi` and `bat --color=always` write them, draws in those colors. A closure's text, and text a hook sets, keep only the colors of their escapes. See [Colors](../colors.md).
 

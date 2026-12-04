@@ -1,8 +1,8 @@
 //! Syntax highlighting for `gui preview`'s file text, as fffinder does it:
 //! bat's grammars for syntect (Rust, Python, JavaScript, C, Go, shell,
 //! TOML, YAML, CSV and nearly two hundred more) and a light or dark theme to
-//! match the window. Loading the grammars takes a while the first time, so
-//! the view calls this off the UI thread.
+//! match the window. Coloring a long file takes long enough to miss frames,
+//! so the view colors off the UI thread, the lines in view first.
 
 use std::path::Path;
 use std::sync::OnceLock;
@@ -65,46 +65,94 @@ fn to_style(style: highlighting::Style) -> Style {
     out
 }
 
-/// Colored runs covering `text`, the start of the file at `path`.
-///
-/// # Arguments
-///
-/// * `text` - the start of the file, as the preview shows it
-/// * `path` - the file, whose name picks the grammar
-/// * `dark` - whether the window is dark, which picks the colors
-///
-/// # Returns
-///
-/// The runs, or `None` when no grammar knows the file, or a line is too
-/// long to be worth it.
-///
-/// # Examples
-///
-/// ```ignore
-/// let spans = highlight("fn main() {}\n", Path::new("main.rs"), true).expect("Rust");
-/// assert_eq!(spans.last().map(|s| s.0.end), Some(13));
-/// ```
-pub fn highlight(text: &str, path: &Path, dark: bool) -> Option<Spans> {
-    if text.lines().any(|line| line.len() > LONGEST_LINE) {
-        return None;
-    }
-    let syntax = grammar(path, text.lines().next().unwrap_or_default())?;
-    let theme = &themes().themes[if dark { DARK_THEME } else { LIGHT_THEME }];
-    let mut lines = HighlightLines::new(syntax, theme);
-    let mut spans = Spans::new();
-    let mut at = 0;
-    for line in LinesWithEndings::from(text) {
-        for (style, piece) in lines.highlight_line(line, syntaxes()).ok()? {
-            push_span(&mut spans, at..at + piece.len(), to_style(style));
-            at += piece.len();
+/// A file's text being colored a few lines at a time, so the lines in view
+/// can show before the rest are done. syntect reads a file line by line, so
+/// the colors of the first lines never change once the rest are colored.
+pub struct Coloring<'a> {
+    text: &'a str,
+    lines: HighlightLines<'static>,
+    rest: LinesWithEndings<'a>,
+    /// Where the next line starts in `text`.
+    at: usize,
+    spans: Spans,
+}
+
+impl<'a> Coloring<'a> {
+    /// Start coloring `text`, the start of the file at `path`.
+    ///
+    /// # Arguments
+    ///
+    /// * `text` - the start of the file, as the preview shows it
+    /// * `path` - the file, whose name picks the grammar
+    /// * `dark` - whether the window is dark, which picks the colors
+    ///
+    /// # Returns
+    ///
+    /// `None` when no grammar knows the file, or a line is too long to be
+    /// worth it.
+    ///
+    /// # Examples
+    ///
+    /// ```ignore
+    /// let mut coloring = Coloring::new("fn main() {}\n", Path::new("main.rs"), true)?;
+    /// assert_eq!(coloring.advance(usize::MAX), Some(false));
+    /// assert_eq!(coloring.spans().last().map(|s| s.0.end), Some(13));
+    /// ```
+    pub fn new(text: &'a str, path: &Path, dark: bool) -> Option<Self> {
+        if text.lines().any(|line| line.len() > LONGEST_LINE) {
+            return None;
         }
+        let syntax = grammar(path, text.lines().next().unwrap_or_default())?;
+        let theme = &themes().themes[if dark { DARK_THEME } else { LIGHT_THEME }];
+        Some(Self {
+            text,
+            lines: HighlightLines::new(syntax, theme),
+            rest: LinesWithEndings::from(text),
+            at: 0,
+            spans: Spans::new(),
+        })
     }
-    Some(spans)
+
+    /// Color up to `count` more lines.
+    ///
+    /// # Returns
+    ///
+    /// Whether lines are left to color, or `None` when the grammar fails on
+    /// a line.
+    pub fn advance(&mut self, count: usize) -> Option<bool> {
+        for line in self.rest.by_ref().take(count) {
+            for (style, piece) in self.lines.highlight_line(line, syntaxes()).ok()? {
+                push_span(
+                    &mut self.spans,
+                    self.at..self.at + piece.len(),
+                    to_style(style),
+                );
+                self.at += piece.len();
+            }
+        }
+        Some(self.at < self.text.len())
+    }
+
+    /// The colored runs so far, in order and not overlapping.
+    pub fn spans(&self) -> &Spans {
+        &self.spans
+    }
+
+    /// The colored runs, once [`Coloring::advance`] has colored every line.
+    pub fn into_spans(self) -> Spans {
+        self.spans
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn highlight(text: &str, path: &Path, dark: bool) -> Option<Spans> {
+        let mut coloring = Coloring::new(text, path, dark)?;
+        coloring.advance(usize::MAX)?;
+        Some(coloring.into_spans())
+    }
 
     #[test]
     fn known_languages_are_colored_end_to_end() {
@@ -127,6 +175,26 @@ mod tests {
         assert!(highlight("all:\n\techo\n", Path::new("Makefile"), true).is_some());
         assert!(highlight("# Title\n", Path::new("README.MD"), true).is_some());
         assert!(highlight("just words", Path::new("notes.txt"), false).is_none());
+    }
+
+    #[test]
+    fn the_first_lines_are_colored_as_the_whole_file_colors_them() {
+        // A comment open across the first break carries into the second line.
+        let text = "/* a\n b */ fn main() {\n    let s = \"x\";\n}\n";
+        let mut coloring = Coloring::new(text, Path::new("main.rs"), true).expect("Rust is known");
+
+        assert_eq!(coloring.advance(2), Some(true), "two lines are left");
+        let first = coloring.spans().clone();
+        assert_eq!(coloring.advance(usize::MAX), Some(false));
+        let whole = coloring.into_spans();
+
+        let two_lines = text.match_indices('\n').nth(1).map(|(at, _)| at + 1);
+        assert_eq!(first.last().map(|s| s.0.end), two_lines);
+        let (last, settled) = first.split_last().expect("runs");
+        assert!(whole.starts_with(settled));
+        // The last run may go on into the next line with the same style.
+        let next = &whole[settled.len()];
+        assert_eq!((next.0.start, next.1), (last.0.start, last.1));
     }
 
     #[test]
