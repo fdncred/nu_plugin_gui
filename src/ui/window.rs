@@ -9,13 +9,14 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
-use futures::channel::oneshot;
+use futures::channel::{mpsc as color_channel, oneshot};
+use futures::future::{self, Either};
 use gpui::base::actions::{Cancel, Confirm};
 use gpui::base::{ScrollBounce, Tree as TreeView, TreeEvent};
 use gpui::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
@@ -194,6 +195,18 @@ const TREE_LEAF: &str = "  ";
 /// scrolling doesn't show them appear.
 const PREVIEW_OVERDRAW: f32 = 400.;
 
+/// How many lines of a file preview are colored before its text shows:
+/// more than a tall window holds. The rest follow in the background.
+const COLORED_FIRST: usize = 150;
+
+/// How many more lines are colored between checks that the preview still
+/// wants them, so arrowing past big files doesn't leave them all coloring.
+const COLOR_BLOCK: usize = 500;
+
+/// The longest a preview keeps showing its old text while its new text is
+/// colored. Past it the new text shows plain, and its colors follow.
+const COLOR_WAIT: Duration = Duration::from_millis(100);
+
 /// A tree row's room past its label: the row's own right padding.
 const TREE_ROW_END: f32 = 12.;
 
@@ -365,6 +378,31 @@ struct PaintKey {
     dark: bool,
 }
 
+/// What a file preview's colors are asked for. Equal requests get equal
+/// colors, so a preview whose key changes but whose request doesn't keeps
+/// the colors it has or has coming.
+#[derive(Debug, Clone, PartialEq)]
+struct ColorRequest {
+    text: SharedString,
+    file: PathBuf,
+    dark: bool,
+}
+
+/// Colored runs that arrived for a [`ColorRequest`], and the text they cover
+/// when it isn't the text asked about: `nu-highlight` sends back its own copy.
+type Colors = (Option<String>, Spans);
+
+/// A file preview's coloring, under way or done, and the key its text
+/// shows under once colored.
+struct Painting {
+    key: PaintKey,
+    request: ColorRequest,
+    /// Since when the preview has shown old text, waiting for new colors.
+    since: Instant,
+    /// Dropping it stops waiting for the colors.
+    _task: Task<Option<()>>,
+}
+
 /// A preview's text with its colors, kept until the text or theme changes.
 /// Clones share the text, its colors and its line breaks.
 #[derive(Clone)]
@@ -379,6 +417,8 @@ struct PaintedText {
     widest: usize,
     /// The text is a Markdown file's, which shows rendered.
     markdown: bool,
+    /// The file coloring the text has, or is waiting for.
+    request: Option<ColorRequest>,
 }
 
 impl PaintedText {
@@ -397,6 +437,7 @@ impl PaintedText {
             lines,
             widest,
             markdown: false,
+            request: None,
         }
     }
 
@@ -406,6 +447,34 @@ impl PaintedText {
         let mut colored = Self::plain(key, text);
         colored.paint(None, &spans, theme);
         colored
+    }
+
+    /// What a preview that shows `shown` shows for `painting`'s request
+    /// once `colors` arrive for it. `None` colors are still to come: the text
+    /// shows plain meanwhile, unless the same words already show in the other
+    /// theme's colors, which stay up until these come.
+    fn recolored(
+        shown: Option<&Self>,
+        painting: &Painting,
+        colors: Option<Colors>,
+        theme: &Theme,
+    ) -> Self {
+        let request = &painting.request;
+        let mut painted = match shown {
+            Some(shown)
+                if shown.request.as_ref() == Some(request)
+                    || (colors.is_none() && !shown.markdown && shown.text == request.text) =>
+            {
+                shown.clone()
+            }
+            _ => Self::plain(painting.key, request.text.to_string()),
+        };
+        if let Some((text, spans)) = colors {
+            painted.paint(text, &spans, theme);
+        }
+        painted.key = painting.key;
+        painted.request = Some(request.clone());
+        painted
     }
 
     /// Take colors that arrived for this text: `spans` over `text`, or over
@@ -522,11 +591,11 @@ pub struct GuiWindow {
     /// sets `row_clicks` to 0.
     list_enter: bool,
     row_clicks: usize,
-    /// Colored preview text by widget id, and the highlighting under way
-    /// for each. Replacing a task drops it, so a preview that moved on to
-    /// another file stops waiting for the old one.
+    /// Colored preview text by widget id, and the file coloring each has
+    /// under way or done. Replacing a coloring drops its task, so a preview
+    /// that moved on to another file stops waiting for the old one.
     painted: HashMap<String, PaintedText>,
-    painting: HashMap<String, Task<()>>,
+    painting: HashMap<String, Painting>,
     /// Hooks waiting for the one running to finish. Hooks run one at a
     /// time, and each gets the state record as the hooks before it left it.
     hook_queue: VecDeque<QueuedHook>,
@@ -3047,8 +3116,8 @@ impl GuiWindow {
     /// colors. Without them, the text of a file is highlighted by its
     /// syntax off the UI thread, so a big file never holds up a frame;
     /// Nushell files go to the shell's `nu-highlight`, which bat's grammars
-    /// lack and which knows the user's `color_config`. The text shows plain
-    /// until its colors arrive. A Markdown file shows rendered instead.
+    /// lack and which knows the user's `color_config`. A Markdown file shows
+    /// rendered instead.
     fn paint_preview(&mut self, id: &str, cx: &mut Context<Self>) -> PaintedText {
         let key = PaintKey {
             revision: self.session.revision(id),
@@ -3059,6 +3128,9 @@ impl GuiWindow {
             && painted.key == key
         {
             return painted.clone();
+        }
+        if self.painting.get(id).is_some_and(|p| p.key == key) {
+            return self.shown_while_coloring(id, key);
         }
         let text = self.session.text(id);
         let file = self.session.preview_file(id);
@@ -3074,16 +3146,23 @@ impl GuiWindow {
         } else if let Some(colored) = ansi::parse(&text) {
             self.painting.remove(id);
             PaintedText::colored(key, colored, cx.theme())
+        } else if let Some(file) = file {
+            let request = ColorRequest {
+                text: text.into(),
+                file,
+                dark: key.dark,
+            };
+            return self.color_file(id, key, request, cx);
         } else {
-            let plain = PaintedText::plain(key, text);
-            match file {
-                Some(path) => self.highlight_file(id, key, plain.text.clone(), &path, cx),
-                None => {
-                    self.painting.remove(id);
-                }
-            }
-            plain
+            self.painting.remove(id);
+            PaintedText::plain(key, text)
         };
+        self.show_painted(id, painted.clone());
+        painted
+    }
+
+    /// Show `painted` in preview `id`, from the top when its text is new.
+    fn show_painted(&mut self, id: &str, painted: PaintedText) {
         let same_text = self
             .painted
             .get(id)
@@ -3093,14 +3172,35 @@ impl GuiWindow {
         {
             control.restart(painted.line_count());
         }
-        self.painted.insert(id.to_string(), painted.clone());
-        painted
+        self.painted.insert(id.to_string(), painted);
+    }
+
+    /// What preview `id` shows while the colors for its new text, under
+    /// `key`, are on the way: what it showed before, or nothing at first.
+    /// Plain text there would flash as its colors land.
+    fn shown_while_coloring(&self, id: &str, key: PaintKey) -> PaintedText {
+        self.painted
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| PaintedText::plain(key, String::new()))
+    }
+
+    /// Whether preview `id` still shows old text while its new text waits
+    /// for colors.
+    fn waiting_for_colors(&self, id: &str) -> bool {
+        self.painting
+            .get(id)
+            .is_some_and(|p| self.painted.get(id).is_none_or(|shown| shown.key != p.key))
     }
 
     /// Carry out a hook's newest request to scroll preview `id`, after
     /// [`GuiWindow::paint_preview`] has put new text at the top: the line
     /// goes to the middle of the pane where it can.
     fn scroll_preview(&mut self, id: &str, lines: usize) {
+        // The request is for the new text, which shows once colored.
+        if self.waiting_for_colors(id) {
+            return;
+        }
         let Some((line, request)) = self.session.scroll(id) else {
             return;
         };
@@ -3144,67 +3244,158 @@ impl GuiWindow {
         }
     }
 
-    /// Color `text`, the start of the file at `path`, in the background,
-    /// and show it in preview `id` if it still shows the same text.
-    fn highlight_file(
+    /// Show preview `id`'s file text under `key` with the colors `request`
+    /// asks for. Colors already done or under way for the same request are
+    /// kept. Otherwise they are made in the background, and the preview
+    /// keeps what it showed until the lines in view are colored, or until
+    /// [`COLOR_WAIT`] passes.
+    fn color_file(
         &mut self,
         id: &str,
         key: PaintKey,
-        text: SharedString,
-        path: &Path,
+        request: ColorRequest,
         cx: &mut Context<Self>,
-    ) {
-        let nushell = path
+    ) -> PaintedText {
+        if let Some(painting) = self.painting.get_mut(id)
+            && painting.request == request
+        {
+            painting.key = key;
+            if let Some(shown) = self.painted.get_mut(id)
+                && shown.request.as_ref() == Some(&request)
+            {
+                shown.key = key;
+            }
+            return self.shown_while_coloring(id, key);
+        }
+        // Waiting on one file after another counts from the first, so
+        // arrowing through files still shows them.
+        let since = match self.painting.get(id) {
+            Some(old) if self.waiting_for_colors(id) => old.since,
+            _ => Instant::now(),
+        };
+        // The same words in the other theme's colors stay up meanwhile.
+        if let Some(shown) = self.painted.get_mut(id)
+            && !shown.markdown
+            && shown.text == request.text
+        {
+            shown.key = key;
+        }
+        let task = self.start_coloring(id, &request, since, cx);
+        self.painting.insert(
+            id.to_string(),
+            Painting {
+                key,
+                request,
+                since,
+                _task: task,
+            },
+        );
+        self.shown_while_coloring(id, key)
+    }
+
+    /// Color `request`'s text in the background and show preview `id`'s
+    /// new text as its colors come: the lines in view first, then the
+    /// rest. When they are slower than what is left of [`COLOR_WAIT`] since
+    /// `since`, the text shows plain until they come.
+    fn start_coloring(
+        &self,
+        id: &str,
+        request: &ColorRequest,
+        since: Instant,
+        cx: &mut Context<Self>,
+    ) -> Task<Option<()>> {
+        let (sender, mut colors) = color_channel::unbounded::<Colors>();
+        let nushell = request
+            .file
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("nu") || ext.eq_ignore_ascii_case("nuon"));
-        // The runs, and the text they cover when it isn't `text` itself:
-        // `nu-highlight` sends back its own copy.
-        let colored: Task<Option<(Option<String>, Spans)>> = if nushell {
+        let coloring: Task<Option<()>> = if nushell {
             let (reply, result) = oneshot::channel();
-            if self
-                .calls
-                .send(CallRequest::Highlight {
-                    source: text.to_string(),
-                    reply,
-                })
-                .is_err()
-            {
-                return;
+            let asked = self.calls.send(CallRequest::Highlight {
+                source: request.text.to_string(),
+                reply,
+            });
+            match asked {
+                Ok(()) => cx.background_spawn(async move {
+                    let (text, spans) = ansi::parse(&result.await.ok()?.ok()?)?.into_parts();
+                    sender.unbounded_send((Some(text), spans)).ok()
+                }),
+                // With no shell to ask, the dropped sender shows the text plain.
+                Err(_) => Task::ready(None),
             }
-            cx.background_spawn(async move {
-                let (text, spans) = ansi::parse(&result.await.ok()?.ok()?)?.into_parts();
-                Some((Some(text), spans))
-            })
         } else {
-            let path = path.to_path_buf();
-            cx.background_spawn(
-                async move { Some((None, syntax::highlight(&text, &path, key.dark)?)) },
-            )
+            let first = COLORED_FIRST + self.unscrolled_line(id);
+            let ColorRequest { text, file, dark } = request.clone();
+            cx.background_spawn(async move {
+                let mut coloring = syntax::Coloring::new(&text, &file, dark)?;
+                // A file that is all in view goes in one piece.
+                if coloring.advance(first)? {
+                    sender
+                        .unbounded_send((None, coloring.spans().clone()))
+                        .ok()?;
+                    while coloring.advance(COLOR_BLOCK)? {
+                        if sender.is_closed() {
+                            return None;
+                        }
+                    }
+                }
+                sender.unbounded_send((None, coloring.into_spans())).ok()
+            })
         };
         let wid = id.to_string();
-        let task = cx.spawn(async move |this, cx| {
-            let Some((text, spans)) = colored.await else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
-                if let Some(painted) = this.painted.get_mut(&wid)
-                    && painted.key == key
-                {
-                    let shown = painted.text.clone();
-                    painted.paint(text, &spans, cx.theme());
-                    // `nu-highlight` sends back its own copy of the text,
-                    // which may break into other lines.
-                    if painted.text != shown
-                        && let Some(Control::Preview(control)) =
-                            this.controls.get(&wid).map(|s| &s.control)
-                    {
-                        control.restart(painted.line_count());
-                    }
-                    cx.notify();
+        let wait = COLOR_WAIT.saturating_sub(since.elapsed());
+        cx.spawn(async move |this, cx| {
+            // Dropped with this task, which drops the receiver of a
+            // `nu-highlight` request, and the shell then skips it.
+            let _coloring = coloring;
+            let timer = cx.background_executor().timer(wait);
+            let mut next = match future::select(colors.next(), timer).await {
+                Either::Left((first, _)) => first,
+                Either::Right(((), first)) => {
+                    this.update(cx, |this, cx| this.take_colors(&wid, None, cx))
+                        .ok()?;
+                    first.await
                 }
-            });
-        });
-        self.painting.insert(id.to_string(), task);
+            };
+            // No colors at all: no grammar knows the file, or the shell
+            // gave none.
+            if next.is_none() {
+                next = Some((None, Spans::new()));
+            }
+            while let Some(colored) = next {
+                this.update(cx, |this, cx| this.take_colors(&wid, Some(colored), cx))
+                    .ok()?;
+                next = colors.next().await;
+            }
+            Some(())
+        })
+    }
+
+    /// The line a hook asked preview `id` to scroll to, if it hasn't yet:
+    /// it shows mid-pane, so the lines to it are colored first too.
+    fn unscrolled_line(&self, id: &str) -> usize {
+        let Some(Slot {
+            control: Control::Preview(control),
+            ..
+        }) = self.controls.get(id)
+        else {
+            return 0;
+        };
+        self.session
+            .scroll(id)
+            .filter(|(_, request)| *request != control.scrolled)
+            .map_or(0, |(line, _)| line)
+    }
+
+    /// Show preview `id`'s new text with `colors` that arrived for it, or
+    /// as [`PaintedText::recolored`] has it while they are still to come.
+    fn take_colors(&mut self, id: &str, colors: Option<Colors>, cx: &mut Context<Self>) {
+        let Some(painting) = self.painting.get(id) else {
+            return;
+        };
+        let painted = PaintedText::recolored(self.painted.get(id), painting, colors, cx.theme());
+        self.show_painted(id, painted);
+        cx.notify();
     }
 
     /// A popup over the window while a hook runs long: it says the window
@@ -3916,7 +4107,8 @@ fn build_menu(
 mod tests {
     use gpui::component::Theme;
 
-    use std::time::Duration;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
 
     use gpui::Keystroke;
 
@@ -3927,11 +4119,11 @@ mod tests {
     use gpui::{AppContext as _, Pixels, ScrollHandle, SharedString, TestAppContext, px};
 
     use super::{
-        HookCount, PaintKey, PaintedText, TREE_LEAF, TREE_OPEN, TREE_ROW_END, TREE_SHUT,
-        TreeColors, TreeControl, duration_text, font_step, label_width, line_ranges,
-        platform_chord, tree_indent,
+        ColorRequest, HookCount, PaintKey, PaintedText, Painting, TREE_LEAF, TREE_OPEN,
+        TREE_ROW_END, TREE_SHUT, TreeColors, TreeControl, duration_text, font_step, label_width,
+        line_ranges, platform_chord, tree_indent,
     };
-    use crate::model::paint::{Color, Style};
+    use crate::model::paint::{Color, Spans, Style};
 
     #[test]
     fn the_settings_shortcut_is_the_platforms_command_comma() {
@@ -4041,6 +4233,125 @@ mod tests {
         assert_eq!(painted.text.as_ref(), "a\nb\nc");
         assert_eq!(painted.line_count(), 3);
         assert!(painted.highlights.is_empty());
+    }
+
+    /// The coloring of `text` from `main.rs`, to show under revision 2.
+    fn painting(text: &str, dark: bool) -> Painting {
+        Painting {
+            key: PaintKey {
+                revision: 2,
+                dark,
+                ..key()
+            },
+            request: ColorRequest {
+                text: text.to_string().into(),
+                file: "main.rs".into(),
+                dark,
+            },
+            since: Instant::now(),
+            _task: gpui::Task::ready(Some(())),
+        }
+    }
+
+    fn red_first_byte() -> Spans {
+        let red = Style {
+            foreground: Some(Color::Red),
+            ..Style::default()
+        };
+        vec![(0..1, red)]
+    }
+
+    #[test]
+    fn new_text_shows_with_the_colors_that_came_for_it() {
+        let theme = Theme::default();
+        let old = PaintedText::plain(key(), "old".into());
+        let new = painting("new\ntext", false);
+
+        let shown =
+            PaintedText::recolored(Some(&old), &new, Some((None, red_first_byte())), &theme);
+
+        assert_eq!(shown.text.as_ref(), "new\ntext");
+        assert_eq!(shown.line_count(), 2);
+        assert_eq!(shown.key, new.key);
+        assert_eq!(shown.request.as_ref(), Some(&new.request));
+        assert_eq!(shown.highlights.len(), 1);
+    }
+
+    #[test]
+    fn colors_that_are_slow_leave_new_text_plain_meanwhile() {
+        let theme = Theme::default();
+        let old = PaintedText::plain(key(), "old".into());
+        let new = painting("new", false);
+
+        let shown = PaintedText::recolored(Some(&old), &new, None, &theme);
+
+        assert_eq!(shown.text.as_ref(), "new");
+        assert!(shown.highlights.is_empty());
+        assert_eq!(
+            shown.request.as_ref(),
+            Some(&new.request),
+            "its colors still to come"
+        );
+    }
+
+    #[test]
+    fn the_same_words_keep_their_old_colors_until_new_ones_come() {
+        let theme = Theme::default();
+        let light = painting("same", false);
+        let colored = PaintedText::recolored(None, &light, Some((None, red_first_byte())), &theme);
+        let dark = painting("same", true);
+
+        let kept = PaintedText::recolored(Some(&colored), &dark, None, &theme);
+        assert_eq!(
+            kept.highlights.len(),
+            1,
+            "a slow theme change keeps the light colors up"
+        );
+        assert_eq!(kept.key, dark.key);
+        assert_eq!(
+            kept.request.as_ref(),
+            Some(&dark.request),
+            "so a later key change with the same words isn't left waiting"
+        );
+
+        let none = PaintedText::recolored(Some(&kept), &dark, Some((None, Spans::new())), &theme);
+        assert!(
+            none.highlights.is_empty(),
+            "no colors at all leaves the words plain"
+        );
+    }
+
+    #[test]
+    fn the_rest_of_the_colors_replace_the_first_lines_ones() {
+        let theme = Theme::default();
+        let request = painting("a\nb", false);
+        let first = PaintedText::recolored(None, &request, Some((None, red_first_byte())), &theme);
+        let mut whole = red_first_byte();
+        whole.push((2..3, whole[0].1));
+
+        let shown = PaintedText::recolored(Some(&first), &request, Some((None, whole)), &theme);
+
+        assert_eq!(shown.highlights.len(), 2);
+        assert!(
+            Rc::ptr_eq(&shown.lines, &first.lines),
+            "the lines aren't found again"
+        );
+    }
+
+    #[test]
+    fn a_highlighters_own_copy_of_the_text_replaces_it() {
+        let theme = Theme::default();
+        let request = painting("ls", false);
+
+        let shown = PaintedText::recolored(
+            None,
+            &request,
+            Some((Some("ls\n".into()), red_first_byte())),
+            &theme,
+        );
+
+        assert_eq!(shown.text.as_ref(), "ls\n");
+        assert_eq!(shown.request.as_ref(), Some(&request.request));
     }
 
     #[test]
