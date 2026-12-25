@@ -55,7 +55,7 @@ pub fn offscreen_renderer() -> anyhow::Result<Box<dyn PlatformHeadlessRenderer>>
     #[cfg(windows)]
     {
         // GPUI has no offscreen renderer of its own on Windows.
-        Ok(Box::new(gpui_wgpu::WgpuHeadlessRenderer::new()?))
+        Ok(Box::new(gpui_renderer_wgpu::WgpuHeadlessRenderer::new()?))
     }
     #[cfg(not(windows))]
     {

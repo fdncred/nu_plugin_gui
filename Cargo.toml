@@ -76,7 +76,8 @@ libc = "0.2.192"
 windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Threading"] }
 # GPUI's own offscreen renderers are Metal on macOS and wgpu on Linux. On
 # Windows it has none, so `gui run --term` uses wgpu's there, as fffinder does.
-gpui-pre-wgpu = { version = "0.3.16", features = ["test-support"] }
+# It has to be the version gpui-kit pins, or its renderer is for another GPUI.
+gpui_renderer_wgpu = { version = "0.3.0", features = ["test-support"] }
 # The window handle type GPUI's Windows platform window returns. It has to be
 # the `windows` version GPUI uses (0.62 for gpui-kit 1.1), not the newest, or
 # its HWND is a different type.
