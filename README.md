@@ -12,7 +12,7 @@ Double-click a row and the window closes and hands that row to the rest of the p
 
 ## Install
 
-`gui` is built against `nu-plugin` 0.117.0, so it loads in Nushell 0.117.x.
+`gui` is built against `nu-plugin` 0.118.0, so it loads in Nushell 0.118.x.
 
 Each [release](https://github.com/fdncred/nu_plugin_gui/releases) has binaries for macOS, Linux and Windows, on x86_64 and ARM64. [cargo-binstall](https://github.com/cargo-bins/cargo-binstall) downloads the one for your system into `~/.cargo/bin`. Where there isn't one, it builds from source, as `cargo install nu_plugin_gui` does:
 

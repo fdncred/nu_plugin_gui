@@ -1,6 +1,5 @@
-use chrono::{FixedOffset, TimeZone as _};
 use nu_plugin::{EngineInterface, EvaluatedCall, PluginCommand};
-use nu_protocol::{Example, LabeledError, PipelineData, Signature, SyntaxShape, Value};
+use nu_protocol::{DateTime, Example, LabeledError, PipelineData, Signature, SyntaxShape, Value};
 
 use super::{Build, builder, closure_flag, hook_flag, input_flags};
 use crate::GuiPlugin;
@@ -54,8 +53,8 @@ Hooks set it with a date or 'YYYY-MM-DD' text."
             Example {
                 example: "(gui date --id d --value 2026-12-03T00:00:00+09:00 | gui debug).values.d",
                 description: "The value is a date.",
-                result: FixedOffset::east_opt(9 * 3600)
-                    .and_then(|tokyo| tokyo.with_ymd_and_hms(2026, 12, 3, 0, 0, 0).single())
+                result: DateTime::parse_rfc3339("2026-12-03T00:00:00+09:00")
+                    .ok()
                     .map(Value::test_date),
             },
         ]

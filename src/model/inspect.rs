@@ -261,7 +261,7 @@ fn options(kind: &Kind) -> Vec<Fact> {
                 o.value
                     .as_ref()
                     .and_then(super::pickers::day_of)
-                    .map_or_else(|| "none".into(), |(y, m, d)| format!("{y}-{m:02}-{d:02}")),
+                    .map_or_else(|| "none".into(), |day| day.to_string()),
             ),
             Fact::new("--placeholder", or_none(&o.placeholder)),
             Fact::new("--label", or_none(&o.label)),

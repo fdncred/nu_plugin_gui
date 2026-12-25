@@ -1,9 +1,9 @@
 [package]
 name = "nu_plugin_gui"
-version = "0.4.0"
+version = "0.5.0"
 authors = ["Darren Schroeder"]
 edition = "2024"
-# gpui-kit 0.12 uses str::trim_prefix, stable since Rust 1.100.
+# gpui-kit uses str::trim_prefix, stable since Rust 1.100.
 rust-version = "1.100"
 description = "A Nushell plugin that builds desktop GUIs from composable `gui` commands, drawn with GPUI"
 license = "MIT"
@@ -14,8 +14,8 @@ categories = ["command-line-utilities", "gui"]
 include = ["/src", "/tests", "/build.rs", "/README.md", "/LICENSE"]
 
 [dependencies]
-nu-plugin = "0.117.0"
-nu-protocol = "0.117.0"
+nu-plugin = "0.118.0"
+nu-protocol = "0.118.0"
 
 # gpui-kit pins a matching set of GPUI, platform, gpui-component and asset
 # crates. It is renamed to `gpui` so GPUI paths and macro output resolve
@@ -23,41 +23,38 @@ nu-protocol = "0.117.0"
 # brings GPUI's offscreen renderers, which `gui run --term` draws with, and
 # `render_to_image`, which `gui run --snapshot` uses. `syntect` colors the
 # code blocks in `gui markdown`.
-gpui = { package = "gpui-kit", version = "0.12.0", features = ["syntect", "test-support"] }
+gpui = { package = "gpui-kit", version = "1.1.0", features = ["syntect", "test-support"] }
 
 anyhow = "1.0.105"
-# The dates `gui date` holds: local midnight on the day picked. Already in
-# the tree through nu-protocol.
-chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 # Nushell's config directory, where the settings picked in a window are
 # saved, found as Nushell finds it. The version Nushell's crates use.
 dirs = "7.0.0"
 base64 = "0.23.1"
 futures = "0.3.34"
 icy_sixel = "0.7.0"
-# The days gpui-component's date picker takes and gives. Already in the tree
-# through gpui-component.
-jiff = "1.1.0"
+# The days `gui date` holds and gpui-component's date picker takes and gives.
+# Already in the tree through nu-protocol and gpui-component.
+jiff = "1.1.1"
 # The image type GPUI's offscreen renderers return; features come from GPUI.
 image = { version = "0.25.10", default-features = false }
 # File names colored as Nushell's `ls` colors them: `LS_COLORS`, or
 # Nushell's own defaults (`nu_utils::get_ls_colors`) when it isn't set. Both
 # were already in the tree through nu-protocol.
 lscolors = { version = "0.21.0", default-features = false }
-nu-utils = "0.117.0"
+nu-utils = "0.118.0"
 # Values colored by type from `$env.config.color_config`, parsed the way
 # `table` parses it. Its nu-engine dependency is already in the tree.
-nu-color-config = "0.117.0"
+nu-color-config = "0.118.0"
 png = "0.18.1"
 # A `gui run --term` window implements GPUI's platform window, which must
 # say it has no native handle.
 raw-window-handle = "0.6.2"
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 # The saved settings file. Already in the tree.
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 # The errors a `gui run` call thread answers a window with. Already in the
 # tree through nu-protocol.
-thiserror = "2.0.21"
+thiserror = "2.0.24"
 # How many columns a preview line takes, which picks the line that sets how
 # far numbered lines scroll sideways. Already in the tree through nu-protocol.
 unicode-width = "0.2.3"
@@ -73,21 +70,21 @@ typetag = "0.2.23"
 vte = "0.15.0"
 
 [target."cfg(unix)".dependencies]
-libc = "0.2.191"
+libc = "0.2.192"
 
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Threading"] }
 # GPUI's own offscreen renderers are Metal on macOS and wgpu on Linux. On
 # Windows it has none, so `gui run --term` uses wgpu's there, as fffinder does.
-gpui-pre-wgpu = { version = "0.3.15", features = ["test-support"] }
+gpui-pre-wgpu = { version = "0.3.16", features = ["test-support"] }
 # The window handle type GPUI's Windows platform window returns. It has to be
-# the `windows` version GPUI uses (0.62 for gpui-kit 0.12), not the newest, or
+# the `windows` version GPUI uses (0.62 for gpui-kit 1.1), not the newest, or
 # its HWND is a different type.
 windows = { version = "0.62.2", features = ["Win32_Foundation"] }
 
 [dev-dependencies]
-nu-parser = "0.117.0"
-nu-plugin-test-support = "0.117.0"
+nu-parser = "0.118.0"
+nu-plugin-test-support = "0.118.0"
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.build-dependencies]
 pkg-config = "0.3.34"

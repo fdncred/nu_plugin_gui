@@ -456,7 +456,7 @@ fn number_date_and_color_read_what_they_are_given() -> Result<(), ShellError> {
     let Some(Value::Date { val, .. }) = values.get("d") else {
         panic!("expected a date, got {:?}", values.get("d"));
     };
-    assert_eq!(val.date_naive().to_string(), "2026-12-03");
+    assert_eq!(val.to_civil().date().to_string(), "2026-12-03");
     Ok(())
 }
 

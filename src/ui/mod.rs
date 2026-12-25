@@ -26,8 +26,8 @@ use futures::StreamExt;
 use futures::channel::mpsc::UnboundedReceiver;
 use gpui::component::{Theme, ThemeMode, ThemeRegistry};
 use gpui::{
-    ActivationPolicy, AnyWindowHandle, App, AppContext, Global, Hsla, QuitMode, SharedString,
-    TitlebarOptions, WeakEntity, WindowBounds, WindowOptions, px, size,
+    ActivationPolicy, AnyWindowHandle, App, AppContext, AsyncApp, Entity, Global, Hsla, QuitMode,
+    SharedString, Task, TitlebarOptions, WeakEntity, WindowBounds, WindowOptions, px, size,
 };
 
 use crate::model::theme::ThemeChoice;
@@ -79,8 +79,8 @@ pub fn run(mut rx: UnboundedReceiver<UiMessage>) {
             })
             .detach();
             let windows: Windows = Rc::default();
-            open(*first, &platform, &windows, cx);
             cx.spawn(async move |cx| {
+                open(*first, &platform, &windows, cx).await;
                 while let Some(message) = rx.next().await {
                     if let UiMessage::Term(token, message) = message {
                         // Terminal input goes to the window the way a
@@ -95,19 +95,52 @@ pub fn run(mut rx: UnboundedReceiver<UiMessage>) {
                         }
                         continue;
                     }
-                    cx.update(|cx| match message {
-                        UiMessage::Launch(launch) => open(*launch, &platform, &windows, cx),
-                        UiMessage::Close(token) => close(token, &windows, cx),
+                    match message {
+                        UiMessage::Launch(launch) => {
+                            open(*launch, &platform, &windows, cx).await;
+                        }
+                        UiMessage::Close(token) => cx.update(|cx| close(token, &windows, cx)),
                         UiMessage::Term(..) => {}
-                    });
+                    }
                 }
             })
             .detach();
         });
 }
 
-fn open(mut launch: Launch, platform: &HybridPlatform, windows: &Windows, cx: &mut App) {
+/// Open a window and keep it in `windows`. GPUI opens windows in a later
+/// turn of its loop, so the message loop awaits this before it reads on: a
+/// second launch can't take this one's terminal, and a close or terminal input
+/// sent meanwhile finds the window.
+async fn open(launch: Launch, platform: &HybridPlatform, windows: &Windows, cx: &mut AsyncApp) {
     let token = launch.token;
+    let calls = launch.calls.clone();
+    let opening = cx.update(|cx| start_opening(launch, platform, cx));
+    let result = opening.await;
+    let term = platform.take_opened();
+    match result {
+        Ok((handle, view)) => {
+            windows.borrow_mut().insert(
+                token,
+                Entry {
+                    handle,
+                    view: view.downgrade(),
+                    term,
+                },
+            );
+        }
+        Err(err) => {
+            let _ = calls.send(CallRequest::Failed(format!("{err:#}")));
+        }
+    }
+}
+
+/// Ask GPUI for the window `launch` describes.
+fn start_opening(
+    mut launch: Launch,
+    platform: &HybridPlatform,
+    cx: &mut App,
+) -> Task<anyhow::Result<(AnyWindowHandle, Entity<GuiWindow>)>> {
     let calls = launch.calls.clone();
     let term = match launch.term.take() {
         Some(term) => match term::offscreen_renderer() {
@@ -163,25 +196,9 @@ fn open(mut launch: Launch, platform: &HybridPlatform, windows: &Windows, cx: &m
     if let Some(term) = term {
         platform.next_window_in_terminal(term);
     }
-    let result = gpui::open_window(options, cx, |window, cx| {
+    gpui::open_window(options, cx, move |window, cx| {
         cx.new(|cx| GuiWindow::new(launch, in_terminal, window, cx))
-    });
-    let term = platform.take_opened();
-    match result {
-        Ok((handle, view)) => {
-            windows.borrow_mut().insert(
-                token,
-                Entry {
-                    handle,
-                    view: view.downgrade(),
-                    term,
-                },
-            );
-        }
-        Err(err) => {
-            let _ = calls.send(CallRequest::Failed(format!("{err:#}")));
-        }
-    }
+    })
 }
 
 fn close(token: u64, windows: &Windows, cx: &mut App) {

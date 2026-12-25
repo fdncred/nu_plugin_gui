@@ -9,8 +9,8 @@
 //!
 //! Each is `null` while empty.
 
-use chrono::{Datelike as _, Local, NaiveDate, TimeZone as _};
-use nu_protocol::{Span, Value};
+use jiff::civil;
+use nu_protocol::{DateTime, Span, Value};
 
 use super::session::slider_value;
 use super::widget::NumberOptions;
@@ -62,10 +62,10 @@ pub fn date(value: &Value) -> Option<Value> {
         Value::String { val, .. } if val.trim().is_empty() => Some(Value::nothing(span)),
         Value::String { val, .. } => {
             let text = val.trim();
-            if let Ok(day) = NaiveDate::parse_from_str(text, "%Y-%m-%d") {
-                return local_midnight(day.year(), day.month(), day.day());
+            if let Ok(day) = civil::Date::strptime("%Y-%m-%d", text) {
+                return local_midnight(day);
             }
-            chrono::DateTime::parse_from_rfc3339(text)
+            DateTime::parse_rfc3339(text)
                 .ok()
                 .map(|d| Value::date(d, span))
         }
@@ -78,30 +78,22 @@ pub fn date(value: &Value) -> Option<Value> {
 ///
 /// # Returns
 ///
-/// `(year, month, day)`, or `None` when `value` isn't a date.
-pub fn day_of(value: &Value) -> Option<(i32, u32, u32)> {
-    let Value::Date { val, .. } = value else {
-        return None;
-    };
-    let day = val.date_naive();
-    Some((day.year(), day.month(), day.day()))
+/// The day, or `None` when `value` isn't a date.
+pub fn day_of(value: &Value) -> Option<civil::Date> {
+    match value {
+        Value::Date { val, .. } => Some(val.to_civil().date()),
+        _ => None,
+    }
 }
 
 /// Local midnight on a day, the date a date picker's day stands for.
 ///
 /// # Returns
 ///
-/// The date, or `None` when the day doesn't exist. Where midnight is
-/// skipped for daylight saving, the first moment of the day.
-pub fn local_midnight(year: i32, month: u32, day: u32) -> Option<Value> {
-    let start = NaiveDate::from_ymd_opt(year, month, day)?.and_hms_opt(0, 0, 0)?;
-    let local = Local.from_local_datetime(&start).earliest().or_else(|| {
-        // Midnight fell in a gap; an hour later is on the same day.
-        Local
-            .from_local_datetime(&(start + chrono::Duration::hours(1)))
-            .earliest()
-    })?;
-    Some(Value::date(local.fixed_offset(), Span::unknown()))
+/// The date, or `None` when it is past the dates Nushell can hold. Where
+/// midnight is skipped for daylight saving, the first moment of the day.
+pub fn local_midnight(day: civil::Date) -> Option<Value> {
+    DateTime::from_civil_local(day.at(0, 0, 0, 0)).map(|date| Value::date(date, Span::unknown()))
 }
 
 /// `value` as `gui color` holds it.
@@ -150,6 +142,8 @@ pub const DATE_HELP: &str = "use a date, such as 2026-12-03 or (date now)";
 mod tests {
     use super::*;
 
+    const DAY: civil::Date = civil::date(2026, 12, 3);
+
     fn opts(min: Option<f64>, max: Option<f64>, ints: bool) -> NumberOptions {
         NumberOptions {
             min,
@@ -186,22 +180,21 @@ mod tests {
 
     #[test]
     fn a_date_shows_the_day_it_names_in_its_own_offset() {
-        let late =
-            chrono::DateTime::parse_from_rfc3339("2026-12-03T23:30:00-06:00").expect("valid date");
-        assert_eq!(day_of(&Value::test_date(late)), Some((2026, 12, 3)));
-        let early =
-            chrono::DateTime::parse_from_rfc3339("2026-12-03T00:30:00+09:00").expect("valid date");
-        assert_eq!(day_of(&Value::test_date(early)), Some((2026, 12, 3)));
+        for text in ["2026-12-03T23:30:00-06:00", "2026-12-03T00:30:00+09:00"] {
+            let date = DateTime::parse_rfc3339(text).expect("valid date");
+            assert_eq!(day_of(&Value::test_date(date)), Some(DAY), "{text}");
+        }
     }
 
     #[test]
     fn a_written_day_is_local_midnight_on_it() {
         let picked = date(&Value::test_string("2026-12-03")).expect("a date");
-        assert_eq!(day_of(&picked), Some((2026, 12, 3)));
-        assert_eq!(Some(picked), local_midnight(2026, 12, 3));
+        assert_eq!(day_of(&picked), Some(DAY));
+        assert_eq!(Some(picked), local_midnight(DAY));
+        assert_eq!(date(&Value::test_string("2026-12-3")), local_midnight(DAY));
         assert_eq!(date(&Value::test_string("")), Some(Value::test_nothing()));
         assert_eq!(date(&Value::test_string("Dec 3")), None);
-        assert_eq!(local_midnight(2026, 2, 30), None);
+        assert_eq!(date(&Value::test_string("2026-02-30")), None);
     }
 
     #[test]

@@ -1814,7 +1814,7 @@ impl GuiWindow {
                     Control::Input(state)
                 }
                 Kind::Date(opts) => {
-                    let day = opts.value.as_ref().and_then(civil_day);
+                    let day = opts.value.as_ref().and_then(pickers::day_of);
                     let state = cx.new(|cx| {
                         let mut state = DatePickerState::new(window, cx).date_format("%Y-%m-%d");
                         if let Some(day) = day {
@@ -1830,14 +1830,7 @@ impl GuiWindow {
                             let DatePickerEvent::Change(picked) = event;
                             let value = picked
                                 .start()
-                                .and_then(|d| {
-                                    let d = d.date();
-                                    pickers::local_midnight(
-                                        i32::from(d.year()),
-                                        d.month().unsigned_abs().into(),
-                                        d.day().unsigned_abs().into(),
-                                    )
-                                })
+                                .and_then(|d| pickers::local_midnight(d.date()))
                                 .unwrap_or_else(|| Value::nothing(Span::unknown()));
                             this.dispatch(Event::Change(wid.clone(), value), window, cx);
                         },
@@ -2172,7 +2165,7 @@ impl GuiWindow {
                     });
                 }
                 Control::Date(state) if value_changed => {
-                    let day = self.session.value(&id).and_then(civil_day);
+                    let day = self.session.value(&id).and_then(pickers::day_of);
                     state.update(cx, |s, cx| {
                         s.set_date(CalendarDate::Single(day), window, cx)
                     });
@@ -3769,17 +3762,6 @@ fn tree_item(node: &TreeNode, expanded: bool, open: &HashSet<&str>) -> TreeItem 
     TreeItem::new(node.path.clone(), node.label.clone())
         .children(node.children.iter().map(|c| tree_item(c, false, open)))
         .expanded(expanded || open.contains(node.path.as_str()))
-}
-
-/// The day a date value names, as the date picker takes it.
-fn civil_day(value: &Value) -> Option<jiff::civil::Date> {
-    let (year, month, day) = pickers::day_of(value)?;
-    jiff::civil::Date::new(
-        i16::try_from(year).ok()?,
-        i8::try_from(month).ok()?,
-        i8::try_from(day).ok()?,
-    )
-    .ok()
 }
 
 fn form_label(w: &Widget) -> Option<String> {
